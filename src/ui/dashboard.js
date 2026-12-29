@@ -209,15 +209,69 @@
   // Instant client-side quick filter on tables with [data-quick-filter]
   document.querySelectorAll('[data-quick-filter]').forEach(inp => {
     const targetId = inp.getAttribute('data-quick-filter');
-    const tbody = document.getElementById(targetId);
-    if (!tbody) return;
+    const table = document.getElementById(targetId);
+    if (!table) return;
     inp.addEventListener('input', () => {
       const q = inp.value.trim().toLowerCase();
-      tbody.querySelectorAll('tr').forEach(tr => {
+      table.querySelectorAll('tbody tr:not(.group-toggle-row)').forEach(tr => {
         tr.hidden = q.length > 0 && !tr.textContent.toLowerCase().includes(q);
+      });
+      // A search also looks inside collapsed groups; clearing it restores them.
+      table.querySelectorAll('[data-group-toggle]').forEach(btn => {
+        const group = document.getElementById(btn.dataset.groupToggle);
+        group.hidden = q.length === 0 && btn.getAttribute('aria-expanded') !== 'true';
+        btn.closest('tr').hidden = q.length > 0;
       });
     });
   });
+
+  // Collapsible sections and table groups keep their state across reloads
+  const foldKey = name => `octistat:fold:${name}`;
+  const readFold = name => {
+    try { return localStorage.getItem(foldKey(name)); } catch { return null; }
+  };
+  const saveFold = (name, open) => {
+    try { localStorage.setItem(foldKey(name), open ? '1' : '0'); } catch { /* storage unavailable */ }
+  };
+
+  document.querySelectorAll('[data-group-toggle]').forEach(btn => {
+    const name = btn.dataset.groupToggle;
+    const group = document.getElementById(name);
+    const setOpen = open => {
+      btn.setAttribute('aria-expanded', String(open));
+      group.hidden = !open;
+    };
+    const saved = readFold(name);
+    if (saved !== null) setOpen(saved === '1');
+    btn.addEventListener('click', () => {
+      const open = btn.getAttribute('aria-expanded') !== 'true';
+      setOpen(open);
+      saveFold(name, open);
+    });
+  });
+
+  document.querySelectorAll('details[data-remember]').forEach(details => {
+    const name = details.dataset.remember;
+    const saved = readFold(name);
+    if (saved !== null) details.open = saved === '1';
+    // The click fires before the browser flips the open state.
+    details.querySelector(':scope > summary').addEventListener('click', () => saveFold(name, !details.open));
+  });
+
+  // Links to a collapsed section open it first
+  const revealHash = hash => {
+    const target = hash.length > 1 && document.getElementById(hash.slice(1));
+    const details = target && target.closest('details[data-remember]');
+    if (!details) return;
+    details.open = true;
+    saveFold(details.dataset.remember, true);
+    target.scrollIntoView();
+  };
+  document.querySelectorAll('a[href^="#"]').forEach(link => {
+    link.addEventListener('click', () => revealHash(link.hash));
+  });
+  window.addEventListener('hashchange', () => revealHash(location.hash));
+  revealHash(location.hash);
 
   // =========================================================================
   // Drag-and-Drop Multi-Import Account Card Merger

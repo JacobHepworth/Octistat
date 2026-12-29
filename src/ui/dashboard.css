@@ -747,3 +747,12 @@ input[type=checkbox] { flex:none; width:16px; height:16px; accent-color:var(--ac
   .settings-body {padding:12px}
   .topbar-controls {gap:8px}
 }
+.fold+.fold {border-top:1px solid var(--line)}
+.fold>summary {padding:14px 18px;font-weight:600}
+.fold>summary .pill {margin-left:8px}
+.fold>.panel-body {padding-top:0}
+.fold>.panel-body>p {margin-top:0}
+.fold>.panel {border:0;border-radius:0;border-top:1px solid var(--line)}
+.group-toggle {width:100%;padding:6px 0;border:0;background:none;color:var(--sub);font:inherit;font-weight:600;text-align:left}
+.group-toggle::before {content:"\25B8";display:inline-block;width:18px}
+.group-toggle[aria-expanded=true]::before {content:"\25BE"}

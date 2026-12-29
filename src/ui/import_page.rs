@@ -5,7 +5,7 @@ use crate::models::{
     DatabaseHealth, IdentityPatchbayData, ImportReport, MediaServer, WebhookConfig,
 };
 use crate::ui::layout::{fmt_bytes, fmt_int};
-use crate::ui::users::render_identity_patchbay;
+use crate::ui::users::{render_identity_patchbay, unassigned_account_count};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_import_and_settings_page(
@@ -18,134 +18,16 @@ pub fn render_import_and_settings_page(
     allow_viewer_login: bool,
 ) -> Markup {
     html! {
-        // 1. Multi-Format Jellystat + Tautulli (Plex) Importer
         nav class="tabs" aria-label="Administration" {
             a href="#connections" {"Connections"}
-            a href="#upload" {"Import history"}
-            a href="#dnd-merger-panel" {"Match accounts"}
             a href="#notifications" {"Notifications"}
             a href="#keys" {"API keys"}
             a href="#database" {"Database"}
+            a href="#upload" {"Import history"}
+            a href="#match-accounts" {"Match accounts"}
+            @if !imports.is_empty() { a href="#import-log" {"Import log"} }
         }
-        section class="grid-main-side" id="upload" {
-            div class="panel" {
-                div class="panel-head" {
-                    div {
-                        h2 class="panel-title" { "Import history" }
-                        div class="panel-sub" {
-                            "Jellystat, Tautulli (Plex) and Playback Reporting. Duplicate sessions are skipped."
-                        }
-                    }
-
-                }
-                div class="panel-body" {
-                    form id="import-upload-form" method="post" action="/api/v1/import/upload" enctype="multipart/form-data" style="display:flex; flex-direction:column; gap:12px;" {
-                        label for="backup-file-input" id="import-dropzone" class="dropzone" style="cursor:pointer;" {
-
-                            div style="font-weight:700; font-size:14px; color:#f8fafc;" {
-                                "Choose files or drop backups here"
-                            }
-                            div style="font-size:12px; color:var(--text-muted); max-width:560px;" {
-                                "You can pick files from different folders one at a time or drop multiple at once. Supported: .json · .jsonl · pg_dump .sql · .bac · tautulli.db · .db.zip · .csv · .tsv"
-                            }
-                            div id="selected-file-label" class="mono" style="font-size:12px; color:var(--emerald); margin-top:4px;" {
-                                "No files queued yet"
-                            }
-                            input id="backup-file-input" type="file" name="file" multiple
-                                  accept=".zip,.json,.jsonl,.ndjson,.bac,.db,.sqlite,.sqlite3,.sql,.csv,.tsv"
-                                  style="display:none;";
-                        }
-
-                        div id="queued-files-list" class="queued-files-list" hidden {}
-
-                        div class="form-grid" {
-                            div class="field" {
-                                label for="import_page-1" { "Server Namespace / ID Override (Optional)" }
-                                input id="import_page-1" type="text" name="override_server_id" placeholder="Leave blank to preserve original ServerId";
-                            }
-                            div class="field" {
-                                label style="display:flex; align-items:center; gap:7px; cursor:pointer; padding-bottom:6px;" {
-                                    input type="checkbox" name="auto_match_users" value="1" checked;
-                                    span { "Auto-match imported users to current users by username / email" }
-                                }
-                            }
-                            div style="display:flex; justify-content:flex-end; gap:8px;" {
-                                button type="button" id="add-more-files-btn" class="btn" { "+ Add File" }
-                                button type="submit" id="import-submit-btn" class="btn btn-primary" disabled { "Import" }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Database Health & Maintenance Card
-            div class="panel" id="database" {
-                div class="panel-head" {
-                    h2 class="panel-title" { "Database" }
-                    span class="pill pill-emerald" { (health.wal_mode.to_uppercase()) " MODE" }
-                }
-                div class="panel-body" style="display:flex; flex-direction:column; gap:8px;" {
-                    div class="db-mini-row mono" {
-                        span { "Database File" }
-                        strong style="max-width:210px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title=(health.db_path) {
-                            (health.db_path)
-                        }
-                    }
-                    div class="db-mini-row mono" {
-                        span { "Storage Footprint" }
-                        strong { (fmt_bytes(health.file_size_bytes)) }
-                    }
-                    div class="db-mini-row mono" {
-                        span { "Playback Sessions" }
-                        strong { (fmt_int(health.total_sessions)) }
-                    }
-                    div class="db-mini-row mono" {
-                        span { "Canonical / Raw Users" }
-                        strong { (health.active_canonical_users) " / " (health.total_users) }
-                    }
-                    div class="db-mini-row mono" {
-                        span { "Active Identity Links" }
-                        strong { (health.user_identity_links) }
-                    }
-                    div class="db-mini-row mono" {
-                        span { "Libraries / Media Items" }
-                        strong { (health.total_libraries) " / " (fmt_int(health.total_items)) }
-                    }
-                    div class="db-mini-row mono" {
-                        span { "History Span" }
-                        strong {
-                            @if let (Some(e), Some(l)) = (health.earliest_session, health.latest_session) {
-                                (e.format("%Y-%m-%d")) " → " (l.format("%Y-%m-%d"))
-                            } @else {
-                                "Empty"
-                            }
-                        }
-                    }
-
-                    div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; padding-top:10px; border-top:1px solid var(--border);" {
-                        form method="post" action="/api/v1/db/optimize" {
-                            button type="submit" class="btn btn-sm" { "Optimize database" }
-                        }
-                        a href="/api/v1/export/octistat.db" class="btn btn-sm" { "SQLite .db Snapshot" }
-                        a href="/api/v1/export/history.json" class="btn btn-sm" { "Backup JSON" }
-                        @if health.demo_sessions == 0 {
-                            form method="post" action="/api/v1/demo/seed" {
-                                button type="submit" class="btn btn-sm" { "Load demo data" }
-                            }
-                        } @else {
-                            form method="post" action="/api/v1/demo/purge" {
-                                button type="submit" class="btn btn-danger btn-sm" { "Remove demo data" }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Visual Multi-Column Drag-Line Account Merger (Match Tautulli / Plex & Jellystat accounts across imports!)
-        (render_identity_patchbay(patchbay, "/import"))
-
-        // 3. Jellyfin, Ferrofin & Plex Server Connectors
+        // 1. Jellyfin, Ferrofin & Plex Server Connectors
         section class="panel" id="connections" {
             div class="panel-head" {
                 div {
@@ -291,7 +173,7 @@ pub fn render_import_and_settings_page(
             }
         }
 
-        // 4. Webhooks & Programmatic API Tokens
+        // 2. Webhooks & Programmatic API Tokens
         section class="grid-2" id="notifications" {
             div class="panel" {
                 div class="panel-head" {
@@ -393,42 +275,164 @@ pub fn render_import_and_settings_page(
             }
         }
 
-        // 5. Import Audit History
-        @if !imports.is_empty() {
-            section class="panel" {
-                div class="panel-head" {
-                    h2 class="panel-title" { "Import log (" (imports.len()) ")" }
-
+        // 3. Database Health & Maintenance
+        section class="panel" id="database" {
+            div class="panel-head" {
+                h2 class="panel-title" { "Database" }
+                span class="pill pill-emerald" { (health.wal_mode.to_uppercase()) " MODE" }
+            }
+            div class="panel-body" style="display:flex; flex-direction:column; gap:8px;" {
+                div class="db-mini-row mono" {
+                    span { "Database File" }
+                    strong style="max-width:210px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title=(health.db_path) {
+                        (health.db_path)
+                    }
                 }
-                div class="panel-body-tight table-scroll" {
-                    table class="data-table" {
-                        thead {
-                            tr {
-                                th { "Imported At (UTC)" }
-                                th { "File" }
-                                th { "Detected Format" }
-                                th { "Sessions Imported" }
-                                th { "Duplicates Skipped" }
-                                th { "Users (Auto-Matched)" }
-                                th { "Libraries / Items" }
-                                th { "Duration" }
+                div class="db-mini-row mono" {
+                    span { "Storage Footprint" }
+                    strong { (fmt_bytes(health.file_size_bytes)) }
+                }
+                div class="db-mini-row mono" {
+                    span { "Playback Sessions" }
+                    strong { (fmt_int(health.total_sessions)) }
+                }
+                div class="db-mini-row mono" {
+                    span { "Canonical / Raw Users" }
+                    strong { (health.active_canonical_users) " / " (health.total_users) }
+                }
+                div class="db-mini-row mono" {
+                    span { "Active Identity Links" }
+                    strong { (health.user_identity_links) }
+                }
+                div class="db-mini-row mono" {
+                    span { "Libraries / Media Items" }
+                    strong { (health.total_libraries) " / " (fmt_int(health.total_items)) }
+                }
+                div class="db-mini-row mono" {
+                    span { "History Span" }
+                    strong {
+                        @if let (Some(e), Some(l)) = (health.earliest_session, health.latest_session) {
+                            (e.format("%Y-%m-%d")) " → " (l.format("%Y-%m-%d"))
+                        } @else {
+                            "Empty"
+                        }
+                    }
+                }
+
+                div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; padding-top:10px; border-top:1px solid var(--border);" {
+                    form method="post" action="/api/v1/db/optimize" {
+                        button type="submit" class="btn btn-sm" { "Optimize database" }
+                    }
+                    a href="/api/v1/export/octistat.db" class="btn btn-sm" { "SQLite .db Snapshot" }
+                    a href="/api/v1/export/history.json" class="btn btn-sm" { "Backup JSON" }
+                    @if health.demo_sessions == 0 {
+                        form method="post" action="/api/v1/demo/seed" {
+                            button type="submit" class="btn btn-sm" { "Load demo data" }
+                        }
+                    } @else {
+                        form method="post" action="/api/v1/demo/purge" {
+                            button type="submit" class="btn btn-danger btn-sm" { "Remove demo data" }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Imports: upload, account matching and past jobs, each collapsible
+        section class="panel" id="imports" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { "Imports" }
+                    div class="panel-sub" { "Bring in past history, match its accounts to current users, and review earlier imports." }
+                }
+            }
+            details class="fold" id="upload" data-remember="import-upload" open[health.total_sessions == 0] {
+                summary { "Import history" }
+                div class="panel-body" {
+                    p class="panel-sub" {
+                        "Jellystat, Tautulli (Plex) and Playback Reporting. Duplicate sessions are skipped."
+                    }
+                    form id="import-upload-form" method="post" action="/api/v1/import/upload" enctype="multipart/form-data" style="display:flex; flex-direction:column; gap:12px;" {
+                        label for="backup-file-input" id="import-dropzone" class="dropzone" style="cursor:pointer;" {
+
+                            div style="font-weight:700; font-size:14px; color:#f8fafc;" {
+                                "Choose files or drop backups here"
+                            }
+                            div style="font-size:12px; color:var(--text-muted); max-width:560px;" {
+                                "You can pick files from different folders one at a time or drop multiple at once. Supported: .json · .jsonl · pg_dump .sql · .bac · tautulli.db · .db.zip · .csv · .tsv"
+                            }
+                            div id="selected-file-label" class="mono" style="font-size:12px; color:var(--emerald); margin-top:4px;" {
+                                "No files queued yet"
+                            }
+                            input id="backup-file-input" type="file" name="file" multiple
+                                  accept=".zip,.json,.jsonl,.ndjson,.bac,.db,.sqlite,.sqlite3,.sql,.csv,.tsv"
+                                  style="display:none;";
+                        }
+
+                        div id="queued-files-list" class="queued-files-list" hidden {}
+
+                        div class="form-grid" {
+                            div class="field" {
+                                label for="import_page-1" { "Server Namespace / ID Override (Optional)" }
+                                input id="import_page-1" type="text" name="override_server_id" placeholder="Leave blank to preserve original ServerId";
+                            }
+                            div class="field" {
+                                label style="display:flex; align-items:center; gap:7px; cursor:pointer; padding-bottom:6px;" {
+                                    input type="checkbox" name="auto_match_users" value="1" checked;
+                                    span { "Auto-match imported users to current users by username / email" }
+                                }
+                            }
+                            div style="display:flex; justify-content:flex-end; gap:8px;" {
+                                button type="button" id="add-more-files-btn" class="btn" { "+ Add File" }
+                                button type="submit" id="import-submit-btn" class="btn btn-primary" disabled { "Import" }
                             }
                         }
-                        tbody {
-                            @for job in imports {
+                    }
+                }
+            }
+            details class="fold" id="match-accounts" data-remember="import-match" {
+                summary {
+                    "Match accounts"
+                    span class="pill pill-slate" { (unassigned_account_count(patchbay)) " UNASSIGNED" }
+                }
+                (render_identity_patchbay(patchbay, "/import"))
+            }
+            @if !imports.is_empty() {
+                details class="fold" id="import-log" data-remember="import-log" {
+                    summary {
+                        "Import log"
+                        span class="pill pill-slate" { (imports.len()) }
+                    }
+                    div class="panel-body-tight table-scroll" {
+                        table class="data-table" {
+                            thead {
                                 tr {
-                                    td class="mono" style="color:var(--text-muted);" {
-                                        (job.imported_at.format("%Y-%m-%d %H:%M:%S"))
+                                    th { "Imported At (UTC)" }
+                                    th { "File" }
+                                    th { "Detected Format" }
+                                    th { "Sessions Imported" }
+                                    th { "Duplicates Skipped" }
+                                    th { "Users (Auto-Matched)" }
+                                    th { "Libraries / Items" }
+                                    th { "Duration" }
+                                }
+                            }
+                            tbody {
+                                @for job in imports {
+                                    tr {
+                                        td class="mono" style="color:var(--text-muted);" {
+                                            (job.imported_at.format("%Y-%m-%d %H:%M:%S"))
+                                        }
+                                        td class="mono" { strong { (job.filename) } }
+                                        td { span class="pill pill-cyan" { (job.detected_format) } }
+                                        td class="mono" style="color:var(--emerald);" { strong { "+" (fmt_int(job.sessions_imported as i64)) } }
+                                        td class="mono" style="color:var(--text-dim);" { (fmt_int(job.sessions_skipped_duplicate as i64)) }
+                                        td class="mono" {
+                                            (job.users_imported) " (" (job.users_auto_matched) " matched)"
+                                        }
+                                        td class="mono" { (job.libraries_imported) " / " (job.items_imported) }
+                                        td class="mono" { (job.duration_ms) " ms" }
                                     }
-                                    td class="mono" { strong { (job.filename) } }
-                                    td { span class="pill pill-cyan" { (job.detected_format) } }
-                                    td class="mono" style="color:var(--emerald);" { strong { "+" (fmt_int(job.sessions_imported as i64)) } }
-                                    td class="mono" style="color:var(--text-dim);" { (fmt_int(job.sessions_skipped_duplicate as i64)) }
-                                    td class="mono" {
-                                        (job.users_imported) " (" (job.users_auto_matched) " matched)"
-                                    }
-                                    td class="mono" { (job.libraries_imported) " / " (job.items_imported) }
-                                    td class="mono" { (job.duration_ms) " ms" }
                                 }
                             }
                         }

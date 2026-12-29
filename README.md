@@ -2,7 +2,7 @@
 
 # Octistat
 
-**0.1.1**
+**0.1.2**
 
 Octistat is a self-hosted playback dashboard for Jellyfin, Ferrofin, and Plex. See who’s watching, what’s transcoding, and how viewing habits change over time. Bring in history from Jellystat, Tautulli, or Jellyfin Playback Reporting.
 

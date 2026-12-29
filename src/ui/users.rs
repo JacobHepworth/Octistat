@@ -16,8 +16,12 @@ pub fn render_users_directory(
     patchbay: &IdentityPatchbayData,
     range: TimeRange,
 ) -> Markup {
-    html! {
+    let (assigned, unassigned): (Vec<_>, Vec<_>) =
+        users.iter().partition(|u| u.is_current_server_user);
+    // Before any current user exists, collapsing would leave the directory empty.
+    let expand_unassigned = assigned.is_empty();
 
+    html! {
         // Users Comparison Matrix
         section class="panel" {
             div class="panel-head" {
@@ -25,10 +29,10 @@ pub fn render_users_directory(
                     h2 class="panel-title" { "Directory (" (users.len()) ")" }
                     div class="panel-sub" { "Select a viewer to see their timeline and preferences." }
                 }
-                input type="text" placeholder="Filter users, devices, titles..." data-quick-filter="users-tbody" style="width:230px;";
+                input type="text" placeholder="Filter users, devices, titles..." data-quick-filter="users-table" style="width:230px;";
             }
             div class="panel-body-tight table-scroll" {
-                table class="data-table" {
+                table class="data-table" id="users-table" {
                     thead {
                         tr {
                             th { "User / Origin" }
@@ -44,60 +48,88 @@ pub fn render_users_directory(
 
                         }
                     }
-                    tbody id="users-tbody" {
-                        @for u in users {
-                            @let tot = (u.movie_secs + u.episode_secs + u.audio_secs).max(1) as f64;
-                            tr {
-                                td {
-                                    div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;" {
-                                        a class="row-link" href=(format!("/users/{}?range={}", url_enc(&u.user_id), range.code())) {
-                                            (u.username)
-                                        }
-                                        @if u.is_admin {
-                                            span class="pill pill-violet" { "ADMIN" }
-                                        }
-                                        span class=(origin_pill_cls(&u.origin, u.is_current_server_user)) {
-                                            (origin_short_label(&u.origin, u.is_current_server_user))
-                                        }
-                                    }
-                                    @if !u.linked_aliases.is_empty() {
-                                        div style="font-size:12px; color:var(--cyan); margin-top:2px;" class="mono" {
-                                            "Unified: " (u.linked_aliases.join(" + "))
-                                        }
+                    tbody {
+                        @for u in &assigned { (render_directory_row(u, range)) }
+                    }
+                    @if !unassigned.is_empty() {
+                        tbody {
+                            tr class="group-toggle-row" {
+                                td colspan="10" {
+                                    button type="button" class="group-toggle" data-group-toggle="unassigned-users" aria-controls="unassigned-users" aria-expanded=(expand_unassigned) {
+                                        "Unassigned users (" (unassigned.len()) ")"
                                     }
                                 }
-                                td class="mono" { strong { (fmt_duration_short(u.total_watch_secs)) } }
-                                td class="mono" { (fmt_int(u.play_count)) }
-                                td class="mono" { (fmt_duration_short(u.avg_session_secs)) }
-                                td class="mono" { (format!("{:.0}%", u.avg_completion_pct)) }
-                                td {
-                                    div class="split-mini" title=(format!("TV: {} · Movies: {} · Audio: {}", fmt_duration_short(u.episode_secs), fmt_duration_short(u.movie_secs), fmt_duration_short(u.audio_secs))) {
-                                        div style=(format!("width:{:.1}%; background:{}", (u.episode_secs as f64 / tot) * 100.0, MediaType::Episode.color())) {}
-                                        div style=(format!("width:{:.1}%; background:{}", (u.movie_secs as f64 / tot) * 100.0, MediaType::Movie.color())) {}
-                                        div style=(format!("width:{:.1}%; background:{}", (u.audio_secs as f64 / tot) * 100.0, MediaType::Audio.color())) {}
-                                    }
-                                }
-                                td class="mono" {
-                                    span class=(if u.transcode_pct > 40.0 { "pill pill-rose" } else if u.transcode_pct > 15.0 { "pill pill-amber" } else { "pill pill-emerald" }) {
-                                        (format!("{:.0}%", u.transcode_pct))
-                                    }
-                                }
-                                td class="mono" { (format!("{:02}:00", u.peak_hour)) }
-                                td style="color:var(--text-muted);" { (u.top_client) " · " (u.top_device) }
-                                td { (render_sparkline(&u.sparkline_14d, "#74d6bd", 94, 24)) }
-
                             }
+                        }
+                        tbody id="unassigned-users" hidden[!expand_unassigned] {
+                            @for u in &unassigned { (render_directory_row(u, range)) }
                         }
                     }
                 }
             }
         }
-        @let pending=patchbay.columns.iter().filter(|c|!c.is_target_column).flat_map(|c|&c.nodes).filter(|n|n.merged_into.is_none()).count();
         details class="matcher" {
-            summary { "Match accounts · " (pending) " unassigned" }
+            summary { "Match accounts · " (unassigned_account_count(patchbay)) " unassigned" }
             (render_identity_patchbay(patchbay,"/users"))
         }
     }
+}
+
+fn render_directory_row(u: &UserDirectoryRow, range: TimeRange) -> Markup {
+    html! {
+        @let tot = (u.movie_secs + u.episode_secs + u.audio_secs).max(1) as f64;
+        tr {
+            td {
+                div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;" {
+                    a class="row-link" href=(format!("/users/{}?range={}", url_enc(&u.user_id), range.code())) {
+                        (u.username)
+                    }
+                    @if u.is_admin {
+                        span class="pill pill-violet" { "ADMIN" }
+                    }
+                    span class=(origin_pill_cls(&u.origin, u.is_current_server_user)) {
+                        (origin_short_label(&u.origin, u.is_current_server_user))
+                    }
+                }
+                @if !u.linked_aliases.is_empty() {
+                    div style="font-size:12px; color:var(--cyan); margin-top:2px;" class="mono" {
+                        "Unified: " (u.linked_aliases.join(" + "))
+                    }
+                }
+            }
+            td class="mono" { strong { (fmt_duration_short(u.total_watch_secs)) } }
+            td class="mono" { (fmt_int(u.play_count)) }
+            td class="mono" { (fmt_duration_short(u.avg_session_secs)) }
+            td class="mono" { (format!("{:.0}%", u.avg_completion_pct)) }
+            td {
+                div class="split-mini" title=(format!("TV: {} · Movies: {} · Audio: {}", fmt_duration_short(u.episode_secs), fmt_duration_short(u.movie_secs), fmt_duration_short(u.audio_secs))) {
+                    div style=(format!("width:{:.1}%; background:{}", (u.episode_secs as f64 / tot) * 100.0, MediaType::Episode.color())) {}
+                    div style=(format!("width:{:.1}%; background:{}", (u.movie_secs as f64 / tot) * 100.0, MediaType::Movie.color())) {}
+                    div style=(format!("width:{:.1}%; background:{}", (u.audio_secs as f64 / tot) * 100.0, MediaType::Audio.color())) {}
+                }
+            }
+            td class="mono" {
+                span class=(if u.transcode_pct > 40.0 { "pill pill-rose" } else if u.transcode_pct > 15.0 { "pill pill-amber" } else { "pill pill-emerald" }) {
+                    (format!("{:.0}%", u.transcode_pct))
+                }
+            }
+            td class="mono" { (format!("{:02}:00", u.peak_hour)) }
+            td style="color:var(--text-muted);" { (u.top_client) " · " (u.top_device) }
+            td { (render_sparkline(&u.sparkline_14d, "#74d6bd", 94, 24)) }
+
+        }
+    }
+}
+
+/// Imported accounts that are neither current users nor matched to one.
+pub fn unassigned_account_count(patchbay: &IdentityPatchbayData) -> usize {
+    patchbay
+        .columns
+        .iter()
+        .filter(|c| !c.is_target_column)
+        .flat_map(|c| &c.nodes)
+        .filter(|n| n.merged_into.is_none())
+        .count()
 }
 
 pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &str) -> Markup {

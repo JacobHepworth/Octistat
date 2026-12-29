@@ -10,6 +10,14 @@ The Rust server ships as one executable with embedded styles, JavaScript, icons,
 
 > **Alpha release.** Expect changes to the interface, API, and database schema. Keep a database snapshot before upgrading or importing large archives. Try the demo with a separate database before connecting a live server.
 
+## Screenshots
+
+These views use the built-in demo data.
+
+![Overview with live streams, activity metrics, and daily watch time](docs/overview.png)
+
+![Viewer timeline with watch-time stats and 24-hour playback blocks](docs/user-timeline.png)
+
 ## Quick start
 
 ### Docker Compose

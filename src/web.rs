@@ -1,0 +1,1538 @@
+use std::collections::HashMap;
+use std::convert::Infallible;
+
+use axum::{
+    Form, Json, Router,
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware,
+    response::{
+        Html, IntoResponse, Redirect, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use tokio_stream::wrappers::BroadcastStream;
+use tower_http::compression::CompressionLayer;
+
+use crate::auth::{
+    AuthPrincipal, AuthRole, SESSION_COOKIE_NAME, auth_gate_middleware, build_session_cookie,
+    extract_cookie,
+};
+use crate::db::Database;
+use crate::db::queries::HistoryFilter;
+use crate::demo::seed_demo_data;
+use crate::importer::{ImportOptions, import_bytes};
+use crate::models::{BatchIdentityChanges, MediaServer, ServerKind, TimeRange, WebhookConfig};
+use crate::sync::TelemetryEngine;
+use crate::ui::{
+    auth_pages::{render_login_page, render_setup_page},
+    history::render_history_page,
+    import_page::render_import_and_settings_page,
+    layout::{NavTab, PageShell, render_shell},
+    libraries::render_libraries_page,
+    media::render_media_dossier_page,
+    overview::{render_overview, url_enc},
+    telemetry::render_telemetry_observatory,
+    users::{render_user_detail, render_users_directory},
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Database,
+    pub engine: TelemetryEngine,
+    pub require_auth: bool,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        // First-Run Setup & Authentication Routes
+        .route("/setup", get(page_setup).post(action_setup))
+        .route("/setup/media-server", post(action_setup_media_server))
+        .route("/login", get(page_login).post(action_login))
+        .route("/logout", post(action_logout))
+        .route(
+            "/api/v1/auth/toggle-viewer-login",
+            post(action_toggle_viewer_login),
+        )
+        // HTML Admin Dashboard Views
+        .route("/", get(page_overview))
+        .route("/users", get(page_users))
+        .route("/users/{id}", get(page_user_detail))
+        .route("/libraries", get(page_libraries))
+        .route("/media", get(page_media_dossier))
+        .route("/telemetry", get(page_telemetry))
+        .route("/history", get(page_history))
+        .route("/import", get(page_import))
+        .route("/settings", get(page_import))
+        // JSON REST API & Form Action Endpoints
+        .route("/api/v1/health", get(api_health))
+        .route("/api/v1/stats", get(api_overview_stats))
+        .route("/api/v1/telemetry", get(api_telemetry_stats))
+        .route("/api/v1/media", get(api_media_dossier))
+        .route("/api/v1/active", get(api_active_streams))
+        .route("/api/v1/users", get(api_users_list))
+        .route("/api/v1/users/patchbay", get(api_users_patchbay))
+        .route("/api/v1/users/{id}", get(api_user_detail))
+        .route("/api/v1/users/link", post(action_link_user))
+        .route("/api/v1/users/unlink", post(action_unlink_user))
+        .route("/api/v1/users/batch-links", post(action_batch_links))
+        .route("/api/v1/users/promote", post(action_promote_user))
+        .route("/api/v1/users/auto-match", post(action_auto_match_users))
+        .route("/api/v1/users/create", post(action_create_user))
+        .route("/api/v1/import/upload", post(action_import_upload))
+        .route("/api/v1/import/jellystat", post(api_import_json_raw))
+        .route("/api/v1/export/history.csv", get(export_history_csv))
+        .route("/api/v1/export/history.json", get(export_history_json))
+        .route("/api/v1/export/octistat.db", get(export_sqlite_snapshot))
+        .route("/api/v1/export/statfin.db", get(export_sqlite_snapshot))
+        .route("/api/v1/servers/upsert", post(action_upsert_server))
+        .route("/api/v1/servers/sync", post(action_sync_server))
+        .route(
+            "/api/v1/servers/pull-playback-reporting",
+            post(action_pull_playback_reporting),
+        )
+        .route("/api/v1/servers/toggle", post(action_toggle_server))
+        .route("/api/v1/servers/delete", post(action_delete_server))
+        .route("/api/v1/streams/stop", post(action_stop_stream))
+        .route("/api/v1/streams/message", post(action_message_stream))
+        .route("/api/v1/webhooks/add", post(action_add_webhook))
+        .route("/api/v1/webhooks/test", post(action_test_webhook))
+        .route("/api/v1/webhooks/delete", post(action_delete_webhook))
+        .route("/api/v1/tokens/create", post(action_create_token))
+        .route("/api/v1/tokens/delete", post(action_delete_token))
+        .route("/api/v1/db/optimize", post(action_optimize_db))
+        .route("/api/v1/demo/seed", post(action_seed_demo))
+        .route("/api/v1/demo/purge", post(action_purge_demo))
+        .route("/api/v1/events", get(api_sse_events))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_gate_middleware,
+        ))
+        // Support large 512 MB Jellystat .bac/.jsonl/.sql & Tautulli tautulli.db SQLite uploads
+        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+        .layer(CompressionLayer::new())
+        .with_state(state)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RangeQuery {
+    range: Option<String>,
+    days: Option<usize>,
+    flash: Option<String>,
+    error: Option<String>,
+}
+
+// ============================================================================
+// First-Run Setup & Login Handlers
+// ============================================================================
+
+async fn page_setup(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Response, AppError> {
+    if state.db.has_admin_account()? {
+        return Ok(Redirect::to("/").into_response());
+    }
+    Ok(Html(render_setup_page(q.error.as_deref()).into_string()).into_response())
+}
+
+#[derive(Deserialize)]
+struct SetupForm {
+    username: String,
+    password: String,
+    confirm_password: String,
+}
+
+async fn action_setup(
+    State(state): State<AppState>,
+    Form(form): Form<SetupForm>,
+) -> Result<Response, AppError> {
+    if state.db.has_admin_account()? {
+        return Ok(Redirect::to("/login").into_response());
+    }
+    if form.password != form.confirm_password {
+        return Ok(Redirect::to("/setup?error=Passwords%20do%20not%20match").into_response());
+    }
+    match state
+        .db
+        .create_initial_admin(&form.username, &form.password)
+    {
+        Ok(session_token) => {
+            let cookie = build_session_cookie(&session_token, 30 * 86_400);
+            let mut headers = HeaderMap::new();
+            headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
+            Ok((
+                headers,
+                Redirect::to("/import?flash=Admin%20account%20created.%20Connect%20a%20server%20or%20import%20Jellystat%20%2F%20Tautulli%20backups%20below."),
+            )
+                .into_response())
+        }
+        Err(e) => {
+            Ok(Redirect::to(&format!("/setup?error={}", url_enc(&e.to_string()))).into_response())
+        }
+    }
+}
+
+async fn page_login(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Html<String>, AppError> {
+    let servers = state.db.list_servers()?;
+    let allow_viewers = state.db.allow_viewer_login()?;
+    Ok(Html(
+        render_login_page(q.error.as_deref(), &servers, allow_viewers).into_string(),
+    ))
+}
+
+#[derive(Deserialize)]
+struct MediaServerSetupForm {
+    server_url: String,
+    server_name: Option<String>,
+    kind: Option<String>,
+    username: String,
+    password: String,
+    api_key: Option<String>,
+}
+
+async fn action_setup_media_server(
+    State(state): State<AppState>,
+    Form(form): Form<MediaServerSetupForm>,
+) -> Result<Response, AppError> {
+    if state.db.has_admin_account()? {
+        return Ok(Redirect::to("/login").into_response());
+    }
+
+    let auth_res = match state
+        .engine
+        .authenticate_by_name(&form.server_url, &form.username, &form.password)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(
+                Redirect::to(&format!("/setup?error={}", url_enc(&e.to_string()))).into_response(),
+            );
+        }
+    };
+
+    if !auth_res.is_admin {
+        return Ok(Redirect::to(
+            "/setup?error=Initial%20setup%20requires%20a%20Ferrofin%20or%20Jellyfin%20Administrator%20account",
+        )
+        .into_response());
+    }
+
+    let effective_token = match form.api_key.as_deref().map(str::trim) {
+        Some(key) if !key.is_empty() => key.to_owned(),
+        _ => state
+            .engine
+            .try_provision_permanent_api_key(&form.server_url, &auth_res.access_token)
+            .await
+            .unwrap_or(auth_res.access_token),
+    };
+    let srv_name = form
+        .server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Ferrofin")
+        .to_string();
+
+    let mut srv = MediaServer::new(
+        srv_name,
+        &form.server_url,
+        effective_token,
+        ServerKind::from_db(form.kind.as_deref().unwrap_or("auto")),
+    );
+    if let Some(id) = auth_res.server_id {
+        srv.id = id;
+    }
+
+    state.db.upsert_server(&srv)?;
+    // The supervisor starts polling and syncing metadata independently of this request.
+    state.engine.notify_servers_changed();
+
+    let session_tok = state.db.create_media_sso_session(
+        &auth_res.username,
+        &auth_res.user_id,
+        true,
+        "ferrofin_jellyfin",
+    )?;
+    let cookie = build_session_cookie(&session_tok, 30 * 86_400);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
+    Ok((
+        headers,
+        redirect_with_flash(
+            "/import",
+            "Server connected. Live polling and user sync will run in the background.",
+        ),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    username: String,
+    password: String,
+}
+
+async fn action_login(
+    State(state): State<AppState>,
+    Form(form): Form<LoginForm>,
+) -> Result<Response, AppError> {
+    // 1. Try authenticating against configured Ferrofin / Jellyfin servers first!
+    let servers = state.db.list_servers()?;
+    let allow_viewers = state.db.allow_viewer_login()?;
+    let mut viewer_denied = false;
+
+    for srv in &servers {
+        if let Ok(auth_res) = state
+            .engine
+            .authenticate_by_name(&srv.url, &form.username, &form.password)
+            .await
+        {
+            if !auth_res.is_admin && !allow_viewers {
+                viewer_denied = true;
+                continue;
+            }
+
+            // Ensure this authenticated Ferrofin/Jellyfin user exists in `users` table
+            let origin = if srv
+                .detected_product
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("ferrofin")
+                || srv.kind == ServerKind::Ferrofin
+            {
+                "ferrofin"
+            } else {
+                "jellyfin"
+            };
+            let _ = state.db.upsert_user(&crate::models::TrackedUser {
+                user_id: auth_res.user_id.clone(),
+                server_id: auth_res.server_id.unwrap_or_else(|| srv.id.clone()),
+                username: auth_res.username.clone(),
+                friendly_name: None,
+                email: None,
+                origin: origin.to_string(),
+                is_current_server_user: true,
+                is_admin: auth_res.is_admin,
+                is_active: true,
+                merged_into: None,
+                created_at: chrono::Utc::now(),
+                last_seen_at: Some(chrono::Utc::now()),
+                is_demo: false,
+            });
+
+            // If the server had a stale token error (e.g., 401), refresh its token when an admin signs in!
+            if auth_res.is_admin && srv.last_error.is_some() {
+                let key = state
+                    .engine
+                    .try_provision_permanent_api_key(&srv.url, &auth_res.access_token)
+                    .await
+                    .unwrap_or(auth_res.access_token);
+                state.db.refresh_server_key(srv, &key)?;
+                state.engine.notify_servers_changed();
+            }
+
+            let session_tok = state.db.create_media_sso_session(
+                &auth_res.username,
+                &auth_res.user_id,
+                auth_res.is_admin,
+                origin,
+            )?;
+            let cookie = build_session_cookie(&session_tok, 30 * 86_400);
+            let mut headers = HeaderMap::new();
+            headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
+
+            let dest = if auth_res.is_admin {
+                "/".to_string()
+            } else {
+                format!("/users/{}", url_enc(&auth_res.user_id))
+            };
+            return Ok((headers, Redirect::to(&dest)).into_response());
+        }
+    }
+
+    if viewer_denied {
+        return Ok(Redirect::to(
+            "/login?error=Administrator%20account%20required%20(personal%20viewer%20login%20is%20disabled)",
+        )
+        .into_response());
+    }
+
+    // 2. Fallback to local Statfin admin account (if created or if media server is offline)
+    if let Some(token) = state
+        .db
+        .authenticate_local_admin(&form.username, &form.password)?
+    {
+        let cookie = build_session_cookie(&token, 30 * 86_400);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
+        return Ok((headers, Redirect::to("/")).into_response());
+    }
+
+    Ok(
+        Redirect::to("/login?error=Invalid%20Ferrofin%20%2F%20Jellyfin%20or%20admin%20credentials")
+            .into_response(),
+    )
+}
+
+async fn action_toggle_viewer_login(State(state): State<AppState>) -> Result<Redirect, AppError> {
+    let cur = state.db.allow_viewer_login()?;
+    state.db.set_allow_viewer_login(!cur)?;
+    let msg = if !cur {
+        "Enabled personal timeline sign-in for non-admin Ferrofin / Jellyfin users"
+    } else {
+        "Restricted sign-in to Ferrofin / Jellyfin Administrators only"
+    };
+    Ok(redirect_with_flash("/import", msg))
+}
+
+async fn action_logout(State(state): State<AppState>, req_headers: HeaderMap) -> Response {
+    if let Some(tok) = extract_cookie(&req_headers, SESSION_COOKIE_NAME) {
+        let _ = state.db.revoke_session_token(&tok);
+    }
+    let clear_cookie = build_session_cookie("", 0);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SET_COOKIE, clear_cookie.parse().unwrap());
+    (headers, Redirect::to("/login")).into_response()
+}
+
+// ============================================================================
+// Dashboard Page Handlers
+// ============================================================================
+
+async fn page_overview(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Html<String>, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    let analytics = state.db.overview_analytics(range)?;
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+    let active = state.engine.active_streams();
+
+    let body = render_overview(&analytics, &active, health.total_sessions == 0);
+    let markup = render_shell(
+        &PageShell {
+            title: "Overview",
+            active_tab: NavTab::Overview,
+            range,
+            range_base_path: "/",
+            show_range_picker: false,
+            health: &health,
+            servers: Some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: q.flash.as_deref(),
+        },
+        body,
+    );
+    Ok(Html(markup.into_string()))
+}
+
+async fn page_users(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Html<String>, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    let directory = state.db.user_directory(range)?;
+    let patchbay = state.db.identity_patchbay_data()?;
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+
+    let body = render_users_directory(&directory, &patchbay, range);
+    let markup = render_shell(
+        &PageShell {
+            title: "Users",
+            active_tab: NavTab::Users,
+            range,
+            range_base_path: "/users",
+            show_range_picker: true,
+            health: &health,
+            servers: Some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: q.flash.as_deref(),
+        },
+        body,
+    );
+    Ok(Html(markup.into_string()))
+}
+
+async fn page_user_detail(
+    State(state): State<AppState>,
+    Path(user_id): Path<String>,
+    Query(q): Query<RangeQuery>,
+    req_ext: axum::http::Extensions,
+) -> Result<Response, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    let depth = q.days.unwrap_or(18).clamp(7, 90);
+    let Some(detail) = state
+        .db
+        .user_detail_analytics_with_depth(&user_id, range, depth)?
+    else {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Html("<h1>User not found</h1>".to_string()),
+        )
+            .into_response());
+    };
+    let is_admin_view = req_ext
+        .get::<AuthPrincipal>()
+        .is_none_or(|p| p.role == AuthRole::Admin);
+    let canonical = state.db.list_canonical_users()?;
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+
+    let page_title = format!("{} · Timeline", detail.user.display_name());
+    let base_path = format!("/users/{}?days={depth}", url_enc(&detail.user.user_id));
+    let body = render_user_detail(&detail, &canonical, is_admin_view);
+    let markup = render_shell(
+        &PageShell {
+            title: &page_title,
+            active_tab: NavTab::Users,
+            range,
+            range_base_path: &base_path,
+            show_range_picker: true,
+            health: &health,
+            servers: is_admin_view.then_some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: q.flash.as_deref(),
+        },
+        body,
+    );
+    Ok(Html(markup.into_string()).into_response())
+}
+
+async fn page_libraries(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Html<String>, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    let (libs, top_movies, top_series) = state.db.library_analytics(range)?;
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+
+    let body = render_libraries_page(&libs, &top_movies, &top_series, range);
+    let markup = render_shell(
+        &PageShell {
+            title: "Libraries",
+            active_tab: NavTab::Libraries,
+            range,
+            range_base_path: "/libraries",
+            show_range_picker: true,
+            health: &health,
+            servers: Some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: q.flash.as_deref(),
+        },
+        body,
+    );
+    Ok(Html(markup.into_string()))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct MediaQuery {
+    title: Option<String>,
+    range: Option<String>,
+    flash: Option<String>,
+}
+
+async fn page_media_dossier(
+    State(state): State<AppState>,
+    Query(mq): Query<MediaQuery>,
+) -> Result<Response, AppError> {
+    let range = TimeRange::from_param(mq.range.as_deref());
+    let title = mq.title.unwrap_or_default();
+    let Some(dossier) = state.db.media_title_analytics(&title, range)? else {
+        return Ok(Redirect::to(
+            "/libraries?flash=No%20sessions%20found%20for%20title%20in%20selected%20window",
+        )
+        .into_response());
+    };
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+
+    let page_title = &dossier.title;
+    let base_path = format!("/media?title={}", url_enc(&dossier.title));
+    let body = render_media_dossier_page(&dossier);
+    let markup = render_shell(
+        &PageShell {
+            title: page_title,
+            active_tab: NavTab::Libraries,
+            range,
+            range_base_path: &base_path,
+            show_range_picker: true,
+            health: &health,
+            servers: Some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: mq.flash.as_deref(),
+        },
+        body,
+    );
+    Ok(Html(markup.into_string()).into_response())
+}
+
+async fn page_telemetry(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Html<String>, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    let data = state.db.network_and_transcode_analytics(range)?;
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+
+    let body = render_telemetry_observatory(&data);
+    let markup = render_shell(
+        &PageShell {
+            title: "Network",
+            active_tab: NavTab::Telemetry,
+            range,
+            range_base_path: "/telemetry",
+            show_range_picker: true,
+            health: &health,
+            servers: Some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: q.flash.as_deref(),
+        },
+        body,
+    );
+    Ok(Html(markup.into_string()))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct HistoryQuery {
+    user_id: Option<String>,
+    media_type: Option<String>,
+    play_method: Option<String>,
+    source: Option<String>,
+    q: Option<String>,
+    range: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    flash: Option<String>,
+}
+
+async fn page_history(
+    State(state): State<AppState>,
+    Query(hq): Query<HistoryQuery>,
+) -> Result<Html<String>, AppError> {
+    let filter = HistoryFilter {
+        user_id: hq.user_id,
+        media_type: hq.media_type,
+        play_method: hq.play_method,
+        source: hq.source,
+        search: hq.q,
+        range: hq.range.as_deref().map(|r| TimeRange::from_param(Some(r))),
+        limit: hq.limit.unwrap_or(50).clamp(10, 250),
+        offset: hq.offset.unwrap_or(0),
+    };
+    let (sessions, total) = state.db.query_history(&filter)?;
+    let users = state.db.list_canonical_users()?;
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+
+    let body = render_history_page(&sessions, total, &users, &filter);
+    let markup = render_shell(
+        &PageShell {
+            title: "History",
+            active_tab: NavTab::History,
+            range: TimeRange::All,
+            range_base_path: "/history",
+            show_range_picker: false,
+            health: &health,
+            servers: Some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: hq.flash.as_deref(),
+        },
+        body,
+    );
+    Ok(Html(markup.into_string()))
+}
+
+async fn page_import(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Html<String>, AppError> {
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+    let imports = state.db.list_import_jobs()?;
+    let patchbay = state.db.identity_patchbay_data()?;
+    let webhooks = state.db.list_webhooks()?;
+    let api_tokens = state.db.list_api_tokens()?;
+    let allow_viewers = state.db.allow_viewer_login()?;
+
+    let body = render_import_and_settings_page(
+        &health,
+        &servers,
+        &imports,
+        &patchbay,
+        &webhooks,
+        &api_tokens,
+        allow_viewers,
+    );
+    let markup = render_shell(
+        &PageShell {
+            title: "Imports & servers",
+            active_tab: NavTab::Import,
+            range: TimeRange::Days30,
+            range_base_path: "/import",
+            show_range_picker: false,
+            health: &health,
+            servers: Some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: q.flash.as_deref(),
+        },
+        body,
+    );
+    Ok(Html(markup.into_string()))
+}
+
+// ============================================================================
+// JSON API & Form Handlers
+// ============================================================================
+
+async fn api_health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, AppError> {
+    let h = state.db.health()?;
+    let has_admin = state.db.has_admin_account()?;
+    let servers = state.db.list_servers()?;
+    let enabled: Vec<_> = servers.iter().filter(|s| s.enabled).collect();
+    let errored = enabled.iter().filter(|s| s.last_error.is_some()).count();
+    let healthy = enabled
+        .iter()
+        .filter(|s| s.last_error.is_none() && s.last_sync_at.is_some())
+        .count();
+    let age = state.engine.recorder_heartbeat_age_secs();
+    let loop_alive = state.engine.recorder_loop_alive();
+    let active_streams = state
+        .engine
+        .active_streams()
+        .iter()
+        .filter(|stream| enabled.iter().any(|s| s.id == stream.server_id))
+        .count();
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "setup_required": state.require_auth && !has_admin,
+        "database": h,
+        "recording": {
+            "active": loop_alive && healthy > 0,
+            "loop_alive": loop_alive,
+            "heartbeat_age_secs": age,
+            "enabled_servers": enabled.len(),
+            "healthy_servers": healthy,
+            "errored_servers": errored,
+            "active_streams": active_streams,
+        },
+    })))
+}
+
+async fn api_overview_stats(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    let stats = state.db.overview_analytics(range)?;
+    Ok(Json(serde_json::to_value(stats)?))
+}
+
+async fn api_telemetry_stats(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    let stats = state.db.network_and_transcode_analytics(range)?;
+    Ok(Json(serde_json::to_value(stats)?))
+}
+
+async fn api_media_dossier(
+    State(state): State<AppState>,
+    Query(mq): Query<MediaQuery>,
+) -> Result<Response, AppError> {
+    let range = TimeRange::from_param(mq.range.as_deref());
+    match state
+        .db
+        .media_title_analytics(&mq.title.unwrap_or_default(), range)?
+    {
+        Some(d) => Ok(Json(d).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "title not found"})),
+        )
+            .into_response()),
+    }
+}
+
+async fn api_active_streams(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(Json(serde_json::to_value(state.engine.active_streams())?))
+}
+
+async fn api_users_list(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    Ok(Json(serde_json::to_value(state.db.user_directory(range)?)?))
+}
+
+async fn api_users_patchbay(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    Ok(Json(serde_json::to_value(
+        state.db.identity_patchbay_data()?,
+    )?))
+}
+
+async fn api_user_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Response, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    match state.db.user_detail_analytics(&id, range)? {
+        Some(d) => Ok(Json(d).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "user not found"})),
+        )
+            .into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+struct LinkUserForm {
+    source_user_id: String,
+    target_user_id: String,
+    redirect_to: Option<String>,
+}
+
+async fn action_link_user(
+    State(state): State<AppState>,
+    Form(form): Form<LinkUserForm>,
+) -> Result<Redirect, AppError> {
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    if form.source_user_id.trim().is_empty() || form.target_user_id.trim().is_empty() {
+        return Ok(redirect_with_flash(
+            &dest,
+            "Please select both source and target user",
+        ));
+    }
+    match state
+        .db
+        .link_user_identity(&form.source_user_id, &form.target_user_id, "manual")
+    {
+        Ok(cnt) => Ok(redirect_with_flash(
+            &dest,
+            &format!("Matched user identity and unified {cnt} playback sessions"),
+        )),
+        Err(e) => Ok(redirect_with_flash(&dest, &format!("Match error: {e}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct UnlinkUserForm {
+    source_user_id: String,
+    redirect_to: Option<String>,
+}
+
+async fn action_unlink_user(
+    State(state): State<AppState>,
+    Form(form): Form<UnlinkUserForm>,
+) -> Result<Redirect, AppError> {
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    let restored = state.db.unlink_user_identity(&form.source_user_id)?;
+    Ok(redirect_with_flash(
+        &dest,
+        &format!("Unlinked identity and restored {restored} sessions to original profile"),
+    ))
+}
+
+#[derive(Deserialize)]
+struct BatchLinksForm {
+    changes_json: String,
+    redirect_to: Option<String>,
+}
+
+async fn action_batch_links(
+    State(state): State<AppState>,
+    Form(form): Form<BatchLinksForm>,
+) -> Result<Redirect, AppError> {
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    let parsed: BatchIdentityChanges = serde_json::from_str(&form.changes_json)
+        .map_err(|e| anyhow::anyhow!("Invalid wire changes payload: {e}"))?;
+    let (linked, unlinked, sessions) = state.db.apply_batch_identity_changes(&parsed)?;
+    Ok(redirect_with_flash(
+        &dest,
+        &format!(
+            "Applied {linked} wire connections and {unlinked} disconnects ({sessions} playback sessions updated)"
+        ),
+    ))
+}
+
+#[derive(Deserialize)]
+struct PromoteUserForm {
+    user_id: String,
+    redirect_to: Option<String>,
+}
+
+async fn action_promote_user(
+    State(state): State<AppState>,
+    Form(form): Form<PromoteUserForm>,
+) -> Result<Redirect, AppError> {
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    state.db.promote_user_to_current(&form.user_id)?;
+    Ok(redirect_with_flash(
+        &dest,
+        "Promoted account to Current Server Users column",
+    ))
+}
+
+#[derive(Deserialize)]
+struct RedirectOnlyForm {
+    redirect_to: Option<String>,
+}
+
+async fn action_auto_match_users(
+    State(state): State<AppState>,
+    Form(form): Form<RedirectOnlyForm>,
+) -> Result<Redirect, AppError> {
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    let (users_matched, sessions_moved) = state.db.auto_match_imported_users()?;
+    Ok(redirect_with_flash(
+        &dest,
+        &format!(
+            "Auto-matched {users_matched} imported profiles ({sessions_moved} sessions unified)"
+        ),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateUserForm {
+    username: String,
+    friendly_name: Option<String>,
+    redirect_to: Option<String>,
+}
+
+async fn action_create_user(
+    State(state): State<AppState>,
+    Form(form): Form<CreateUserForm>,
+) -> Result<Redirect, AppError> {
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    let u = state
+        .db
+        .create_current_user(&form.username, form.friendly_name.as_deref(), false)?;
+    Ok(redirect_with_flash(
+        &dest,
+        &format!("Created current user profile '{}'", u.display_name()),
+    ))
+}
+
+async fn action_import_upload(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<Redirect, AppError> {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut override_server_id: Option<String> = None;
+    let mut auto_match_users = false;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| anyhow::anyhow!("Multipart error: {e}"))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "file" {
+            let fname = field
+                .file_name()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("upload_{}.bin", files.len() + 1));
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed reading upload stream: {e}"))?;
+            if !data.is_empty() {
+                files.push((fname, data.to_vec()));
+            }
+        } else if name == "override_server_id" {
+            if let Ok(txt) = field.text().await {
+                let t = txt.trim();
+                if !t.is_empty() {
+                    override_server_id = Some(t.to_string());
+                }
+            }
+        } else if name == "auto_match_users"
+            && let Ok(txt) = field.text().await
+            && (txt == "1" || txt == "true" || txt == "on")
+        {
+            auto_match_users = true;
+        }
+    }
+
+    if files.is_empty() {
+        return Ok(redirect_with_flash(
+            "/import",
+            "No backup files were uploaded",
+        ));
+    }
+
+    let opts = ImportOptions {
+        override_server_id,
+        auto_match_users,
+    };
+
+    let db_clone = state.db.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        let mut ok_reports = Vec::new();
+        let mut errors = Vec::new();
+        for (fname, bytes) in files {
+            match import_bytes(&db_clone, &fname, &bytes, &opts) {
+                Ok(rep) => ok_reports.push(rep),
+                Err(e) => errors.push(format!("{fname}: {e}")),
+            }
+        }
+        (ok_reports, errors)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Import worker panicked: {e}"))?;
+
+    let (reports, errors) = results;
+    let msg = if reports.len() == 1 && errors.is_empty() {
+        let r = &reports[0];
+        format!(
+            "Imported {} ({}) — +{} sessions ({} duplicates skipped), {} users ({} auto-matched) in {}ms",
+            r.filename,
+            r.detected_format,
+            r.sessions_imported,
+            r.sessions_skipped_duplicate,
+            r.users_imported,
+            r.users_auto_matched,
+            r.duration_ms
+        )
+    } else {
+        let total_sessions: usize = reports.iter().map(|r| r.sessions_imported).sum();
+        let total_dups: usize = reports.iter().map(|r| r.sessions_skipped_duplicate).sum();
+        let total_users: usize = reports.iter().map(|r| r.users_imported).sum();
+        let total_matched: usize = reports.iter().map(|r| r.users_auto_matched).sum();
+        let total_ms: u128 = reports.iter().map(|r| r.duration_ms).sum();
+        let names: Vec<&str> = reports.iter().map(|r| r.filename.as_str()).collect();
+        let mut summary = format!(
+            "Imported {} file(s) [{}] — +{} sessions ({} duplicates skipped), {} users ({} auto-matched) in {}ms",
+            reports.len(),
+            names.join(", "),
+            total_sessions,
+            total_dups,
+            total_users,
+            total_matched,
+            total_ms
+        );
+        if !errors.is_empty() {
+            summary.push_str(&format!(" | Failed: {}", errors.join("; ")));
+        }
+        summary
+    };
+    Ok(redirect_with_flash("/import", &msg))
+}
+
+async fn api_import_json_raw(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    body: axum::body::Bytes,
+) -> Result<Json<crate::models::ImportReport>, AppError> {
+    let filename = params
+        .get("filename")
+        .cloned()
+        .unwrap_or_else(|| "api_import.json".to_string());
+    let opts = ImportOptions {
+        override_server_id: params.get("server_id").cloned(),
+        auto_match_users: params
+            .get("auto_match")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true),
+    };
+    let report = import_bytes(&state.db, &filename, &body, &opts)?;
+    Ok(Json(report))
+}
+
+async fn export_history_csv(State(state): State<AppState>) -> Result<Response, AppError> {
+    let (sessions, _) = state.db.query_history(&HistoryFilter {
+        limit: 5000,
+        ..Default::default()
+    })?;
+
+    let mut csv = String::from(
+        "id,started_at,ended_at,user_id,username,raw_username,media_type,series_name,item_name,duration_secs,paused_secs,percent_complete,play_method,video_codec,resolution,client_name,device_name,ip_address,source\n",
+    );
+    for s in sessions {
+        let esc = |v: &str| format!("\"{}\"", v.replace('"', "\"\""));
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{:.1},{},{},{},{},{},{},{}\n",
+            s.id,
+            s.started_at.to_rfc3339(),
+            s.ended_at.to_rfc3339(),
+            esc(&s.user_id),
+            esc(&s.username),
+            esc(&s.raw_username),
+            s.media_type.as_str(),
+            esc(s.series_name.as_deref().unwrap_or("")),
+            esc(&s.item_name),
+            s.duration_secs,
+            s.paused_secs,
+            s.percent_complete,
+            s.play_method.as_str(),
+            esc(s.video_codec.as_deref().unwrap_or("")),
+            esc(s.resolution.as_deref().unwrap_or("")),
+            esc(&s.client_name),
+            esc(&s.device_name),
+            esc(s.ip_address.as_deref().unwrap_or("")),
+            esc(&s.source),
+        ));
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "text/csv; charset=utf-8".parse().unwrap(),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"octistat_history.csv\""
+            .parse()
+            .unwrap(),
+    );
+    Ok((headers, csv).into_response())
+}
+
+async fn export_history_json(State(state): State<AppState>) -> Result<Response, AppError> {
+    let (sessions, _) = state.db.query_history(&HistoryFilter {
+        limit: 5000,
+        ..Default::default()
+    })?;
+    let users = state.db.list_all_users()?;
+    let links = state.db.list_user_identity_links()?;
+    let payload = serde_json::to_string_pretty(&serde_json::json!({
+        "exported_by": "octistat",
+        "version": env!("CARGO_PKG_VERSION"),
+        "users": users,
+        "user_identity_links": links,
+        "playback_sessions": sessions,
+    }))?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "application/json; charset=utf-8".parse().unwrap(),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"octistat_backup.json\""
+            .parse()
+            .unwrap(),
+    );
+    Ok((headers, payload).into_response())
+}
+
+async fn export_sqlite_snapshot(State(state): State<AppState>) -> Result<Response, AppError> {
+    let db_clone = state.db.clone();
+    let bytes = tokio::task::spawn_blocking(move || db_clone.create_sqlite_snapshot())
+        .await
+        .map_err(|e| anyhow::anyhow!("Snapshot task panicked: {e}"))??;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        "application/vnd.sqlite3".parse().unwrap(),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        "attachment; filename=\"octistat_snapshot.db\""
+            .parse()
+            .unwrap(),
+    );
+    Ok((headers, bytes).into_response())
+}
+
+#[derive(Deserialize)]
+struct UpsertServerForm {
+    id: Option<String>,
+    name: String,
+    url: String,
+    api_key: String,
+    kind: String,
+    poll_interval_secs: Option<i64>,
+    enabled: Option<String>,
+}
+
+async fn action_upsert_server(
+    State(state): State<AppState>,
+    Form(form): Form<UpsertServerForm>,
+) -> Result<Redirect, AppError> {
+    let mut srv = MediaServer::new(
+        form.name.trim().to_owned(),
+        &form.url,
+        form.api_key.trim().to_owned(),
+        ServerKind::from_db(&form.kind),
+    );
+    if let Some(id) = form.id.filter(|s| !s.trim().is_empty()) {
+        srv.id = id;
+    } else if let Some(existing) = state.db.server_by_url(&srv.url)? {
+        srv.id = existing.id;
+    }
+    srv.poll_interval_secs = form
+        .poll_interval_secs
+        .unwrap_or(MediaServer::DEFAULT_POLL_SECS)
+        .clamp(2, 120);
+    srv.enabled = form
+        .enabled
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+    state.db.upsert_server(&srv)?;
+    if !srv.enabled {
+        state.engine.finalize_server_sessions(&srv.id).await;
+        state.engine.notify_servers_changed();
+        return Ok(redirect_with_flash(
+            "/import",
+            &format!("Saved '{}'. Live polling is paused.", srv.name),
+        ));
+    }
+    // Reload the effective key in case the update kept the previous one.
+    let srv = state
+        .db
+        .list_servers()?
+        .into_iter()
+        .find(|s| s.id == srv.id)
+        .ok_or_else(|| anyhow::anyhow!("Saved server no longer exists"))?;
+    let probe = state.engine.probe_server(&srv).await;
+    if let Ok((product, version, _)) = &probe {
+        state.db.update_server_product(&srv, product, version)?;
+    }
+    // A server can support /Sessions even when /System/Info is unavailable.
+    let poll = state.engine.poll_server_sessions(&srv).await;
+    state.engine.notify_servers_changed();
+    let msg = match (poll, probe) {
+        (Ok(n), Ok((product, version, _))) => format!(
+            "Connected to '{}' ({product} {version}). Live polling is enabled with {n} active streams.",
+            srv.name
+        ),
+        (Ok(n), Err(err)) => format!(
+            "Saved '{}'. Live polling works with {n} active streams. Server detection failed ({err}).",
+            srv.name
+        ),
+        (Err(err), _) => format!(
+            "Saved '{}'. Live polling failed ({err:#}). Check the server URL and API key. Octistat will retry automatically.",
+            srv.name
+        ),
+    };
+    Ok(redirect_with_flash("/import", &msg))
+}
+
+#[derive(Deserialize)]
+struct ServerIdForm {
+    server_id: String,
+}
+
+async fn action_sync_server(
+    State(state): State<AppState>,
+    Form(form): Form<ServerIdForm>,
+) -> Result<Redirect, AppError> {
+    let servers = state.db.list_servers()?;
+    let Some(srv) = servers.into_iter().find(|s| s.id == form.server_id) else {
+        return Ok(redirect_with_flash("/import", "Server not found"));
+    };
+    match state.engine.sync_server_metadata(&srv).await {
+        Ok((u, l)) => {
+            if srv.enabled {
+                let _ = state.engine.poll_server_sessions(&srv).await;
+            }
+            Ok(redirect_with_flash(
+                "/import",
+                &format!("Synced '{}' — {u} users, {l} libraries", srv.name),
+            ))
+        }
+        Err(e) => Ok(redirect_with_flash(
+            "/import",
+            &format!("Sync failed for '{}': {e}", srv.name),
+        )),
+    }
+}
+
+async fn action_pull_playback_reporting(
+    State(state): State<AppState>,
+    Form(form): Form<ServerIdForm>,
+) -> Result<Redirect, AppError> {
+    let servers = state.db.list_servers()?;
+    let Some(srv) = servers.into_iter().find(|s| s.id == form.server_id) else {
+        return Ok(redirect_with_flash("/import", "Server not found"));
+    };
+    match state.engine.pull_playback_reporting_history(&srv).await {
+        Ok(cnt) => Ok(redirect_with_flash(
+            "/import",
+            &format!(
+                "Pulled +{cnt} historical sessions from Playback Reporting plugin on '{}'",
+                srv.name
+            ),
+        )),
+        Err(e) => Ok(redirect_with_flash(
+            "/import",
+            &format!("Playback Reporting pull failed: {e}"),
+        )),
+    }
+}
+
+async fn action_toggle_server(
+    State(state): State<AppState>,
+    Form(form): Form<ServerIdForm>,
+) -> Result<Redirect, AppError> {
+    let servers = state.db.list_servers()?;
+    if let Some(mut srv) = servers.into_iter().find(|s| s.id == form.server_id) {
+        srv.enabled = !srv.enabled;
+        state.db.upsert_server(&srv)?;
+        if !srv.enabled {
+            state.engine.finalize_server_sessions(&srv.id).await;
+        }
+        state.engine.notify_servers_changed();
+        let st = if srv.enabled { "Enabled" } else { "Paused" };
+        return Ok(redirect_with_flash(
+            "/import",
+            &format!("{st} polling for '{}'", srv.name),
+        ));
+    }
+    Ok(redirect_with_flash("/import", "Server not found"))
+}
+
+async fn action_delete_server(
+    State(state): State<AppState>,
+    Form(form): Form<ServerIdForm>,
+) -> Result<Redirect, AppError> {
+    state.db.delete_server(&form.server_id)?;
+    state.engine.finalize_server_sessions(&form.server_id).await;
+    state.engine.notify_servers_changed();
+    Ok(redirect_with_flash("/import", "Removed server connection"))
+}
+
+#[derive(Deserialize)]
+struct StreamActionForm {
+    server_id: String,
+    session_id: String,
+    text: Option<String>,
+}
+
+async fn action_stop_stream(
+    State(state): State<AppState>,
+    Form(form): Form<StreamActionForm>,
+) -> Result<Redirect, AppError> {
+    let servers = state.db.list_servers()?;
+    if let Some(srv) = servers.into_iter().find(|s| s.id == form.server_id) {
+        match state
+            .engine
+            .stop_active_stream(&srv, &form.session_id)
+            .await
+        {
+            Ok(()) => {
+                if srv.enabled {
+                    let _ = state.engine.poll_server_sessions(&srv).await;
+                }
+                return Ok(redirect_with_flash("/", "Sent stream stop command"));
+            }
+            Err(e) => return Ok(redirect_with_flash("/", &format!("Stop failed: {e}"))),
+        }
+    }
+    Ok(redirect_with_flash("/", "Server not found"))
+}
+
+async fn action_message_stream(
+    State(state): State<AppState>,
+    Form(form): Form<StreamActionForm>,
+) -> Result<Redirect, AppError> {
+    let servers = state.db.list_servers()?;
+    if let Some(srv) = servers.into_iter().find(|s| s.id == form.server_id) {
+        let msg = form.text.unwrap_or_default();
+        match state
+            .engine
+            .send_stream_message(&srv, &form.session_id, "Octistat Admin", &msg)
+            .await
+        {
+            Ok(()) => return Ok(redirect_with_flash("/", "Delivered OSD message to stream")),
+            Err(e) => return Ok(redirect_with_flash("/", &format!("Message failed: {e}"))),
+        }
+    }
+    Ok(redirect_with_flash("/", "Server not found"))
+}
+
+#[derive(Deserialize)]
+struct AddWebhookForm {
+    name: String,
+    url: String,
+    kind: String,
+}
+
+async fn action_add_webhook(
+    State(state): State<AppState>,
+    Form(form): Form<AddWebhookForm>,
+) -> Result<Redirect, AppError> {
+    state.db.add_webhook(&WebhookConfig {
+        id: 0,
+        name: form.name.trim().to_string(),
+        url: form.url.trim().to_string(),
+        kind: form.kind,
+        on_play_start: true,
+        on_play_stop: true,
+        on_transcode: true,
+        enabled: true,
+    })?;
+    Ok(redirect_with_flash(
+        "/import",
+        "Added webhook notification target",
+    ))
+}
+
+#[derive(Deserialize)]
+struct IdForm {
+    id: i64,
+}
+
+async fn action_test_webhook(
+    State(state): State<AppState>,
+    Form(form): Form<IdForm>,
+) -> Result<Redirect, AppError> {
+    let hooks = state.db.list_webhooks()?;
+    if let Some(wh) = hooks.into_iter().find(|h| h.id == form.id) {
+        match state
+            .engine
+            .send_webhook_payload(
+                &wh,
+                "Octistat Test Notification",
+                "Webhook connectivity verified from Octistat Rust Telemetry Engine.",
+            )
+            .await
+        {
+            Ok(()) => return Ok(redirect_with_flash("/import", "Test webhook delivered")),
+            Err(e) => {
+                return Ok(redirect_with_flash(
+                    "/import",
+                    &format!("Webhook test failed: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(redirect_with_flash("/import", "Webhook not found"))
+}
+
+async fn action_delete_webhook(
+    State(state): State<AppState>,
+    Form(form): Form<IdForm>,
+) -> Result<Redirect, AppError> {
+    state.db.delete_webhook(form.id)?;
+    Ok(redirect_with_flash("/import", "Deleted webhook"))
+}
+
+#[derive(Deserialize)]
+struct CreateTokenForm {
+    label: String,
+}
+
+async fn action_create_token(
+    State(state): State<AppState>,
+    Form(form): Form<CreateTokenForm>,
+) -> Result<Redirect, AppError> {
+    let raw_key = state.db.create_api_token(&form.label)?;
+    Ok(redirect_with_flash(
+        "/import",
+        &format!("Generated API Key (copy now, shown once): {raw_key}"),
+    ))
+}
+
+async fn action_delete_token(
+    State(state): State<AppState>,
+    Form(form): Form<IdForm>,
+) -> Result<Redirect, AppError> {
+    state.db.delete_api_token(form.id)?;
+    Ok(redirect_with_flash("/import", "Revoked API key"))
+}
+
+async fn action_optimize_db(State(state): State<AppState>) -> Result<Redirect, AppError> {
+    state.db.optimize_database()?;
+    Ok(redirect_with_flash(
+        "/import",
+        "Checkpointed WAL journal, ran query planner ANALYZE, and compacted SQLite storage",
+    ))
+}
+
+async fn action_seed_demo(State(state): State<AppState>) -> Result<Redirect, AppError> {
+    let inserted = seed_demo_data(&state.db, Some(&state.engine))?;
+    Ok(redirect_with_flash(
+        "/",
+        &format!(
+            "Seeded {inserted} demo telemetry sessions (including Ferrofin users + legacy Plex/Tautulli & Jellystat profiles ready to match)"
+        ),
+    ))
+}
+
+async fn action_purge_demo(State(state): State<AppState>) -> Result<Redirect, AppError> {
+    let deleted = state.db.purge_demo_data()?;
+    state.engine.set_demo_active_streams(Vec::new());
+    Ok(redirect_with_flash(
+        "/",
+        &format!("Purged {deleted} demo sessions — real and imported records untouched"),
+    ))
+}
+
+async fn api_sse_events(
+    State(state): State<AppState>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.engine.subscribe_events();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
+        match msg {
+            Ok(ev) => Some(Ok(Event::default().data(ev))),
+            Err(_) => None,
+        }
+    });
+    // Let Axum drain long-lived EventSource clients on graceful shutdown.
+    Sse::new(stream.take_until(async move { state.engine.shutdown_requested().await }))
+        .keep_alive(KeepAlive::default())
+}
+
+fn sanitize_redirect(raw: Option<&str>, fallback: &str) -> String {
+    if let Some(r) = raw
+        && r.starts_with('/')
+        && !r.starts_with("//")
+    {
+        return r.to_string();
+    }
+    fallback.to_string()
+}
+
+fn redirect_with_flash(base: &str, msg: &str) -> Redirect {
+    let sep = if base.contains('?') { "&" } else { "?" };
+    Redirect::to(&format!("{base}{sep}flash={}", url_enc(msg)))
+}
+
+pub struct AppError(anyhow::Error);
+
+impl<E> From<E> for AppError
+where
+    E: Into<anyhow::Error>,
+{
+    fn from(err: E) -> Self {
+        Self(err.into())
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        tracing::error!("Request error: {:#}", self.0);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(format!(
+                "<h2>Internal Octistat Error</h2><pre>{}</pre><p><a href=\"/\">Return to Dashboard</a></p>",
+                self.0
+            )),
+        )
+            .into_response()
+    }
+}

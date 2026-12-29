@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Octistat">
+  <rect width="128" height="128" rx="29" fill="#102826"/>
+  <g fill="none" stroke="#74d6bd" stroke-width="9" stroke-linecap="round">
+    <path d="M38 65C30 79 14 77 13 63M90 65C98 79 114 77 115 63"/>
+    <path d="M43 70C39 92 18 80 15 98M85 70C89 92 110 80 113 98"/>
+    <path d="M51 76C51 96 35 92 34 108M77 76C77 96 93 92 94 108"/>
+    <path d="M59 77C61 96 49 102 55 115M69 77C67 96 79 102 73 115"/>
+  </g>
+  <path fill="#74d6bd" d="M64 10c-22 0-37 17-37 42 0 20 16 32 37 32s37-12 37-32c0-25-15-42-37-42Z"/>
+  <g fill="#102826">
+    <rect x="45" y="38" width="9" height="12" rx="2"/>
+    <rect x="60" y="31" width="9" height="19" rx="2"/>
+    <rect x="75" y="24" width="9" height="26" rx="2"/>
+    <circle cx="46" cy="64" r="6"/>
+    <circle cx="82" cy="64" r="6"/>
+  </g>
+</svg>

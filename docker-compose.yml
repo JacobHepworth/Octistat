@@ -1,0 +1,25 @@
+services:
+  octistat:
+    build: .
+    image: octistat:0.1.0
+    container_name: octistat
+    restart: unless-stopped
+    ports:
+      - "${OCTISTAT_PORT:-8097}:8097"
+    environment:
+      - OCTISTAT_DB=/data/octistat.db
+      - OCTISTAT_BIND=0.0.0.0:8097
+      - OCTISTAT_SERVER_URL
+      - OCTISTAT_API_KEY
+      - OCTISTAT_SERVER_NAME
+      - OCTISTAT_POLL_INTERVAL
+      - FERROFIN_URL
+      - FERROFIN_API_KEY
+      - JELLYFIN_URL
+      - JELLYFIN_API_KEY
+      - RUST_LOG=octistat=info,tower_http=info
+    volumes:
+      - octistat_data:/data
+
+volumes:
+  octistat_data:

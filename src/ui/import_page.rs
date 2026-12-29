@@ -1,0 +1,437 @@
+use maud::{Markup, html};
+
+use crate::auth::ApiTokenRecord;
+use crate::models::{
+    DatabaseHealth, IdentityPatchbayData, ImportReport, MediaServer, WebhookConfig,
+};
+use crate::ui::layout::{fmt_bytes, fmt_int};
+use crate::ui::users::render_identity_patchbay;
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_import_and_settings_page(
+    health: &DatabaseHealth,
+    servers: &[MediaServer],
+    imports: &[ImportReport],
+    patchbay: &IdentityPatchbayData,
+    webhooks: &[WebhookConfig],
+    api_tokens: &[ApiTokenRecord],
+    allow_viewer_login: bool,
+) -> Markup {
+    html! {
+        // 1. Multi-Format Jellystat + Tautulli (Plex) Importer
+        nav class="tabs" aria-label="Administration" {
+            a href="#connections" {"Connections"}
+            a href="#upload" {"Import history"}
+            a href="#dnd-merger-panel" {"Match accounts"}
+            a href="#notifications" {"Notifications"}
+            a href="#keys" {"API keys"}
+            a href="#database" {"Database"}
+        }
+        section class="grid-main-side" id="upload" {
+            div class="panel" {
+                div class="panel-head" {
+                    div {
+                        h2 class="panel-title" { "Import history" }
+                        div class="panel-sub" {
+                            "Jellystat, Tautulli (Plex) and Playback Reporting. Duplicate sessions are skipped."
+                        }
+                    }
+
+                }
+                div class="panel-body" {
+                    form id="import-upload-form" method="post" action="/api/v1/import/upload" enctype="multipart/form-data" style="display:flex; flex-direction:column; gap:12px;" {
+                        label for="backup-file-input" id="import-dropzone" class="dropzone" style="cursor:pointer;" {
+
+                            div style="font-weight:700; font-size:14px; color:#f8fafc;" {
+                                "Choose files or drop backups here"
+                            }
+                            div style="font-size:12px; color:var(--text-muted); max-width:560px;" {
+                                "You can pick files from different folders one at a time or drop multiple at once. Supported: .json · .jsonl · pg_dump .sql · .bac · tautulli.db · .db.zip · .csv · .tsv"
+                            }
+                            div id="selected-file-label" class="mono" style="font-size:12px; color:var(--emerald); margin-top:4px;" {
+                                "No files queued yet"
+                            }
+                            input id="backup-file-input" type="file" name="file" multiple
+                                  accept=".zip,.json,.jsonl,.ndjson,.bac,.db,.sqlite,.sqlite3,.sql,.csv,.tsv"
+                                  style="display:none;";
+                        }
+
+                        div id="queued-files-list" class="queued-files-list" hidden {}
+
+                        div class="form-grid" {
+                            div class="field" {
+                                label for="import_page-1" { "Server Namespace / ID Override (Optional)" }
+                                input id="import_page-1" type="text" name="override_server_id" placeholder="Leave blank to preserve original ServerId";
+                            }
+                            div class="field" {
+                                label style="display:flex; align-items:center; gap:7px; cursor:pointer; padding-bottom:6px;" {
+                                    input type="checkbox" name="auto_match_users" value="1" checked;
+                                    span { "Auto-match imported users to current users by username / email" }
+                                }
+                            }
+                            div style="display:flex; justify-content:flex-end; gap:8px;" {
+                                button type="button" id="add-more-files-btn" class="btn" { "+ Add File" }
+                                button type="submit" id="import-submit-btn" class="btn btn-primary" disabled { "Import" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Database Health & Maintenance Card
+            div class="panel" id="database" {
+                div class="panel-head" {
+                    h2 class="panel-title" { "Database" }
+                    span class="pill pill-emerald" { (health.wal_mode.to_uppercase()) " MODE" }
+                }
+                div class="panel-body" style="display:flex; flex-direction:column; gap:8px;" {
+                    div class="db-mini-row mono" {
+                        span { "Database File" }
+                        strong style="max-width:210px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title=(health.db_path) {
+                            (health.db_path)
+                        }
+                    }
+                    div class="db-mini-row mono" {
+                        span { "Storage Footprint" }
+                        strong { (fmt_bytes(health.file_size_bytes)) }
+                    }
+                    div class="db-mini-row mono" {
+                        span { "Playback Sessions" }
+                        strong { (fmt_int(health.total_sessions)) }
+                    }
+                    div class="db-mini-row mono" {
+                        span { "Canonical / Raw Users" }
+                        strong { (health.active_canonical_users) " / " (health.total_users) }
+                    }
+                    div class="db-mini-row mono" {
+                        span { "Active Identity Links" }
+                        strong { (health.user_identity_links) }
+                    }
+                    div class="db-mini-row mono" {
+                        span { "Libraries / Media Items" }
+                        strong { (health.total_libraries) " / " (fmt_int(health.total_items)) }
+                    }
+                    div class="db-mini-row mono" {
+                        span { "History Span" }
+                        strong {
+                            @if let (Some(e), Some(l)) = (health.earliest_session, health.latest_session) {
+                                (e.format("%Y-%m-%d")) " → " (l.format("%Y-%m-%d"))
+                            } @else {
+                                "Empty"
+                            }
+                        }
+                    }
+
+                    div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; padding-top:10px; border-top:1px solid var(--border);" {
+                        form method="post" action="/api/v1/db/optimize" {
+                            button type="submit" class="btn btn-sm" { "Optimize database" }
+                        }
+                        a href="/api/v1/export/octistat.db" class="btn btn-sm" { "SQLite .db Snapshot" }
+                        a href="/api/v1/export/history.json" class="btn btn-sm" { "Backup JSON" }
+                        @if health.demo_sessions == 0 {
+                            form method="post" action="/api/v1/demo/seed" {
+                                button type="submit" class="btn btn-sm" { "Load demo data" }
+                            }
+                        } @else {
+                            form method="post" action="/api/v1/demo/purge" {
+                                button type="submit" class="btn btn-danger btn-sm" { "Remove demo data" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Visual Multi-Column Drag-Line Account Merger (Match Tautulli / Plex & Jellystat accounts across imports!)
+        (render_identity_patchbay(patchbay, "/import"))
+
+        // 3. Jellyfin & Ferrofin Server Connectors
+        section class="panel" id="connections" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { "Server connections" }
+                    div class="panel-sub" {
+                        "Connect one or more Jellyfin or Ferrofin instances for live session polling, user sync, and Ferrofin/Jellyfin account SSO sign-in"
+                    }
+                }
+                div style="display:flex; gap:8px; align-items:center;" {
+                    form method="post" action="/api/v1/auth/toggle-viewer-login" {
+                        button type="submit" class="btn btn-sm" title="Control whether non-admin Ferrofin/Jellyfin users can log in to view their own personal stats & timeline" {
+                            @if allow_viewer_login {
+                                "✓ User Personal Timeline Login: ON"
+                            } @else {
+                                "✕ User Personal Timeline Login: OFF (Admins Only)"
+                            }
+                        }
+                    }
+                    span class="pill pill-slate" { (servers.len()) " CONFIGURED" }
+                }
+            }
+            div class="panel-body" style="display:flex; flex-direction:column; gap:14px;" {
+                form method="post" action="/api/v1/servers/upsert" class="form-grid" {
+                    div class="field" {
+                        label for="import_page-2" { "Display Name" }
+                        input id="import_page-2" type="text" name="name" placeholder="e.g. Ferrofin Main" required;
+                    }
+                    div class="field" {
+                        label for="import_page-3" { "Server URL" }
+                        input id="import_page-3" type="url" name="url" placeholder="http://192.168.1.50:8096" required;
+                    }
+                    div class="field" {
+                        label for="import_page-4" { "API Key (X-Emby-Token)" }
+                        input id="import_page-4" type="password" name="api_key" placeholder="Media server API token" required;
+                    }
+                    div class="field" {
+                        label for="import_page-5" { "Engine Type" }
+                        select id="import_page-5" name="kind" {
+                            option value="auto" { "Auto-Detect (Ferrofin / Jellyfin)" }
+                            option value="ferrofin" { "Ferrofin (Rust)" }
+                            option value="jellyfin" { "Jellyfin" }
+                        }
+                    }
+                    div class="field" {
+                        label for="import_page-6" { "Poll Interval (secs)" }
+                        input id="import_page-6" type="number" name="poll_interval_secs" value=(MediaServer::DEFAULT_POLL_SECS) min="2" max="120";
+                    }
+                    div class="field" {
+                        label style="display:flex; align-items:center; gap:6px; padding-bottom:6px; cursor:pointer;" {
+                            input type="checkbox" name="enabled" value="1" checked;
+                            span { "Enable Live Polling" }
+                        }
+                    }
+                    button type="submit" class="btn btn-primary" { "+ Save Server" }
+                }
+
+                @if !servers.is_empty() {
+                    div class="table-scroll" {
+                        table class="data-table" {
+                            thead {
+                                tr {
+                                    th { "Name" }
+                                    th { "Endpoint URL" }
+                                    th { "Detected Engine" }
+                                    th { "Poll" }
+                                    th { "Status" }
+                                    th { "Last successful poll" }
+                                    th { "Actions" }
+                                }
+                            }
+                            tbody {
+                                @for srv in servers {
+                                    tr {
+                                        td { strong { (srv.name) } }
+                                        td class="mono" { (srv.url) }
+                                        td {
+                                            span class="pill pill-cyan" {
+                                                (srv.detected_product.as_deref().unwrap_or_else(|| srv.kind.label()))
+                                                @if let Some(ref ver) = srv.detected_version {
+                                                    " " (ver)
+                                                }
+                                            }
+                                        }
+                                        td class="mono" { (srv.poll_interval_secs) "s" }
+                                        td {
+                                            @if !srv.enabled {
+                                                span class="pill pill-slate" { "PAUSED" }
+                                            } @else if srv.last_error.is_some() {
+                                                span class="pill pill-rose" { "ERROR" }
+                                            } @else if srv.last_sync_at.is_some() {
+                                                span class="pill pill-emerald" { "ACTIVE" }
+                                            } @else {
+                                                span class="pill pill-amber" { "WAITING FOR FIRST POLL" }
+                                            }
+                                            @if let Some(ref err) = srv.last_error {
+                                                div class="server-error" {
+                                                    strong {
+                                                        (srv.consecutive_failures)
+                                                        @if srv.consecutive_failures == 1 { " failed poll" } @else { " consecutive failed polls" }
+                                                    }
+                                                    div { (err) }
+                                                }
+                                            }
+                                        }
+                                        td class="mono" style="color:var(--text-dim);" {
+                                            @if let Some(dt) = srv.last_sync_at {
+                                                (dt.format("%Y-%m-%d %H:%M:%S"))
+                                            } @else {
+                                                "Never"
+                                            }
+                                        }
+                                        td style="display:flex; gap:6px; flex-wrap:wrap;" {
+                                            form method="post" action="/api/v1/servers/sync" {
+                                                input type="hidden" name="server_id" value=(srv.id);
+                                                button type="submit" class="btn btn-sm" { "Sync Now" }
+                                            }
+                                            form method="post" action="/api/v1/servers/pull-playback-reporting" {
+                                                input type="hidden" name="server_id" value=(srv.id);
+                                                button type="submit" class="btn btn-sm" title="Import history directly from the server's Playback Reporting plugin" {
+                                                    "Pull Plugin History"
+                                                }
+                                            }
+                                            form method="post" action="/api/v1/servers/toggle" {
+                                                input type="hidden" name="server_id" value=(srv.id);
+                                                button type="submit" class="btn btn-sm" {
+                                                    @if srv.enabled { "Pause" } @else { "Enable" }
+                                                }
+                                            }
+                                            form method="post" action="/api/v1/servers/delete" {
+                                                input type="hidden" name="server_id" value=(srv.id);
+                                                button type="submit" class="btn btn-danger btn-sm" { "Delete" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Webhooks & Programmatic API Tokens
+        section class="grid-2" id="notifications" {
+            div class="panel" {
+                div class="panel-head" {
+                    div {
+                        h2 class="panel-title" { "Notifications" }
+                        div class="panel-sub" { "Trigger alerts on stream completion or transcode activity" }
+                    }
+                }
+                div class="panel-body" style="display:flex; flex-direction:column; gap:12px;" {
+                    form method="post" action="/api/v1/webhooks/add" class="form-grid" {
+                        div class="field" {
+                            label for="import_page-7" { "Label" }
+                            input id="import_page-7" type="text" name="name" placeholder="Homelab Discord" required;
+                        }
+                        div class="field" {
+                            label for="import_page-8" { "Format" }
+                            select id="import_page-8" name="kind" {
+                                option value="discord" { "Discord Embed" }
+                                option value="slack" { "Slack Message" }
+                                option value="json" { "Generic JSON" }
+                            }
+                        }
+                        div class="field" {
+                            label for="import_page-9" { "Webhook URL" }
+                            input id="import_page-9" type="url" name="url" placeholder="https://discord.com/api/webhooks/..." required;
+                        }
+                        button type="submit" class="btn" { "+ Add Webhook" }
+                    }
+
+                    @if !webhooks.is_empty() {
+                        div class="table-scroll" {
+                            table class="data-table" {
+                                thead { tr { th { "Name" } th { "Kind" } th { "Actions" } } }
+                                tbody {
+                                    @for wh in webhooks {
+                                        tr {
+                                            td { strong { (wh.name) } }
+                                            td { span class="pill pill-violet" { (wh.kind.to_uppercase()) } }
+                                            td style="display:flex; gap:6px;" {
+                                                form method="post" action="/api/v1/webhooks/test" {
+                                                    input type="hidden" name="id" value=(wh.id);
+                                                    button type="submit" class="btn btn-sm" { "Send Test" }
+                                                }
+                                                form method="post" action="/api/v1/webhooks/delete" {
+                                                    input type="hidden" name="id" value=(wh.id);
+                                                    button type="submit" class="btn btn-danger btn-sm" { "Delete" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div class="panel" {
+                div class="panel-head" {
+                    div {
+                        h2 class="panel-title" id="keys" { "API keys" }
+                        div class="panel-sub" { "Use header X-Octistat-Key or Bearer token for REST API automation" }
+                    }
+                }
+                div class="panel-body" style="display:flex; flex-direction:column; gap:12px;" {
+                    form method="post" action="/api/v1/tokens/create" style="display:flex; gap:8px; align-items:end;" {
+                        div class="field" style="flex:1;" {
+                            label for="import_page-10" { "Key Label" }
+                            input id="import_page-10" type="text" name="label" placeholder="Homepage Widget / Backup Script" required;
+                        }
+                        button type="submit" class="btn" { "+ Generate Key" }
+                    }
+
+                    @if !api_tokens.is_empty() {
+                        div class="table-scroll" {
+                            table class="data-table" {
+                                thead { tr { th { "Label" } th { "Prefix" } th { "Last Used" } th { "" } } }
+                                tbody {
+                                    @for tk in api_tokens {
+                                        tr {
+                                            td { strong { (tk.label) } }
+                                            td class="mono" { (tk.token_prefix) "…" }
+                                            td class="mono" style="color:var(--text-dim); font-size:12px;" {
+                                                (tk.last_used_at.as_deref().unwrap_or("Never"))
+                                            }
+                                            td {
+                                                form method="post" action="/api/v1/tokens/delete" {
+                                                    input type="hidden" name="id" value=(tk.id);
+                                                    button type="submit" class="btn btn-danger btn-sm" { "Revoke" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Import Audit History
+        @if !imports.is_empty() {
+            section class="panel" {
+                div class="panel-head" {
+                    h2 class="panel-title" { "Import log (" (imports.len()) ")" }
+
+                }
+                div class="panel-body-tight table-scroll" {
+                    table class="data-table" {
+                        thead {
+                            tr {
+                                th { "Imported At (UTC)" }
+                                th { "File" }
+                                th { "Detected Format" }
+                                th { "Sessions Imported" }
+                                th { "Duplicates Skipped" }
+                                th { "Users (Auto-Matched)" }
+                                th { "Libraries / Items" }
+                                th { "Duration" }
+                            }
+                        }
+                        tbody {
+                            @for job in imports {
+                                tr {
+                                    td class="mono" style="color:var(--text-muted);" {
+                                        (job.imported_at.format("%Y-%m-%d %H:%M:%S"))
+                                    }
+                                    td class="mono" { strong { (job.filename) } }
+                                    td { span class="pill pill-cyan" { (job.detected_format) } }
+                                    td class="mono" style="color:var(--emerald);" { strong { "+" (fmt_int(job.sessions_imported as i64)) } }
+                                    td class="mono" style="color:var(--text-dim);" { (fmt_int(job.sessions_skipped_duplicate as i64)) }
+                                    td class="mono" {
+                                        (job.users_imported) " (" (job.users_auto_matched) " matched)"
+                                    }
+                                    td class="mono" { (job.libraries_imported) " / " (job.items_imported) }
+                                    td class="mono" { (job.duration_ms) " ms" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

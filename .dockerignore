@@ -1,0 +1,11 @@
+# Only send files the Rust builder requires.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+**/.env*
+**/*.db*
+**/*.sqlite*
+**/*.key
+**/*.pem

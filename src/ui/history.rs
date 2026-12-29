@@ -1,0 +1,161 @@
+use maud::{Markup, html};
+
+use crate::charts::fmt_duration_short;
+use crate::db::queries::HistoryFilter;
+use crate::models::{PlaybackSession, TrackedUser};
+use crate::ui::layout::fmt_int;
+use crate::ui::overview::url_enc;
+
+pub fn render_history_page(
+    sessions: &[PlaybackSession],
+    total_matching: i64,
+    users: &[TrackedUser],
+    filter: &HistoryFilter,
+) -> Markup {
+    let cur_user = filter.user_id.as_deref().unwrap_or("all");
+    let cur_mt = filter.media_type.as_deref().unwrap_or("all");
+    let cur_pm = filter.play_method.as_deref().unwrap_or("all");
+    let cur_src = filter.source.as_deref().unwrap_or("all");
+    let cur_q = filter.search.as_deref().unwrap_or("");
+
+    let page_size = filter.limit.max(1);
+    let cur_page = (filter.offset / page_size) + 1;
+    let total_pages = (total_matching.max(1) as usize).div_ceil(page_size);
+
+    let build_page_url = |new_offset: usize| -> String {
+        format!(
+            "/history?user_id={}&media_type={}&play_method={}&source={}&q={}&offset={}&limit={}",
+            url_enc(cur_user),
+            url_enc(cur_mt),
+            url_enc(cur_pm),
+            url_enc(cur_src),
+            url_enc(cur_q),
+            new_offset,
+            page_size
+        )
+    };
+
+    html! {
+        section class="panel" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { (fmt_int(total_matching)) " matching sessions" }
+                    div class="panel-sub" { "Exports include up to 5,000 unfiltered sessions. JSON includes users and account links." }
+                }
+                div style="display:flex; gap:8px;" {
+                    a class="btn btn-sm" href="/api/v1/export/history.csv" { "Export CSV" }
+                    a class="btn btn-sm" href="/api/v1/export/history.json" { "Export JSON" }
+                }
+            }
+            div class="panel-body" {
+                form method="get" action="/history" class="history-filters" {
+                    div class="field" {
+                        label for="history-1" { "Search title, device or user" }
+                        input id="history-1" type="text" name="q" value=(cur_q) placeholder="e.g. Severance, Apple TV, HEVC...";
+                    }
+                    details open[(cur_user,cur_mt,cur_pm,cur_src)!=("all","all","all","all")] {
+                        summary {"Filter by viewer, media, method or source"}
+                        div class="form-grid" {
+                            div class="field" {
+                                label for="history-2" { "User" }
+                                select id="history-2" name="user_id" {
+                                    option value="all" selected[cur_user == "all"] { "All Users" }
+                                    @for u in users {
+                                        option value=(u.user_id) selected[cur_user == u.user_id] {
+                                            (u.display_name())
+                                        }
+                                    }
+                                }
+                            }
+                            div class="field" {
+                                label for="history-3" { "Media Type" }
+                                select id="history-3" name="media_type" {
+                                    option value="all" selected[cur_mt == "all"] { "All Media Types" }
+                                    option value="Episode" selected[cur_mt == "Episode"] { "TV Episodes" }
+                                    option value="Movie" selected[cur_mt == "Movie"] { "Movies" }
+                                    option value="Audio" selected[cur_mt == "Audio"] { "Music / Audio" }
+                                }
+                            }
+                            div class="field" {
+                                label for="history-4" { "Stream Decision" }
+                                select id="history-4" name="play_method" {
+                                    option value="all" selected[cur_pm == "all"] { "All Stream Methods" }
+                                    option value="DirectPlay" selected[cur_pm == "DirectPlay"] { "Direct Play" }
+                                    option value="DirectStream" selected[cur_pm == "DirectStream"] { "Direct Stream" }
+                                    option value="Transcode" selected[cur_pm == "Transcode"] { "Transcode" }
+                                }
+                            }
+                            div class="field" {
+                                label for="history-5" { "Telemetry Origin" }
+                                select id="history-5" name="source" {
+                                    option value="all" selected[cur_src == "all"] { "All Sources" }
+                                    option value="live_ferrofin" selected[cur_src == "live_ferrofin"] { "Ferrofin Live" }
+                                    option value="live_jellyfin" selected[cur_src == "live_jellyfin"] { "Jellyfin Live" }
+                                    option value="jellystat" selected[cur_src == "jellystat"] { "Jellystat Import" }
+                                    option value="tautulli" selected[cur_src == "tautulli"] { "Tautulli / Plex Import" }
+                                }
+                            }
+                        }
+                    }
+                    div style="display:flex; gap:6px;" {
+                        button type="submit" class="btn btn-primary" { "Apply" }
+                        a href="/history" class="btn" { "Reset" }
+                    }
+                }
+            }
+
+            div class="panel-body-tight table-scroll" {
+                table class="data-table history" {
+                    thead {tr { @for col in ["Title","Viewer","Started (UTC)","Playback","Progress"] { th {(col)} } }}
+                    tbody {
+                        @if sessions.is_empty() {tr {td colspan="5" {"No matching sessions. " a class="row-link" href="/history" {"Clear filters"}}}}
+                        @for s in sessions {
+                            @let title=s.series_name.as_deref().unwrap_or(&s.item_name);
+                            tr {
+                                td {
+                                    a class="row-link" href=(format!("/media?title={}",url_enc(title))) {
+                                        @if let Some(show)=&s.series_name {
+                                            (show)
+                                            @if let (Some(sn),Some(en))=(s.season_number,s.episode_number) {(format!(" S{sn:02}E{en:02}"))}
+                                            " · "
+                                        }
+                                        (s.item_name)
+                                    }
+                                    details {
+                                        summary {(s.media_type.as_str()) " details"}
+                                        div {(s.client_name) " · " (s.device_name)}
+                                        div {
+                                            @if let Some(codec)=s.video_codec.as_ref().or(s.audio_codec.as_ref()) {(codec.to_uppercase())}
+                                            @if let Some(target)=&s.target_video_codec {" → " (target.to_uppercase())}
+                                            @if let Some(res)=&s.resolution {" " (res)}
+                                        }
+                                        div {"Source · " (s.source_badge())}
+                                        @if s.raw_username!=s.username {div {"Original user · " (s.raw_username)}}
+                                    }
+                                }
+                                td {a class="row-link" href=(format!("/users/{}",url_enc(&s.user_id))) {(s.username)}}
+                                td {(s.started_at.format("%Y-%m-%d %H:%M"))}
+                                td {(s.play_method.label())}
+                                td {(fmt_duration_short(s.duration_secs)) " · " (format!("{:.0}%",s.percent_complete))}
+                            }
+                        }
+                    }
+                }
+            }
+
+            div class="panel-head" style="border-top:1px solid var(--border); border-bottom:none;" {
+                span class="mono" style="font-size:12px; color:var(--text-dim);" {
+                    "Page " (cur_page) " of " (total_pages)
+                }
+                div style="display:flex; gap:8px;" {
+                    @if filter.offset >= page_size {
+                        a class="btn btn-sm" href=(build_page_url(filter.offset - page_size)) { "← Newer" }
+                    }
+                    @if (filter.offset + page_size) < (total_matching as usize) {
+                        a class="btn btn-sm" href=(build_page_url(filter.offset + page_size)) { "Older →" }
+                    }
+                }
+            }
+        }
+    }
+}

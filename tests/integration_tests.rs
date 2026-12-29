@@ -1,0 +1,1356 @@
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::Request,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use octistat::{
+    db::Database,
+    demo::seed_demo_data,
+    importer::{ImportOptions, import_bytes},
+    models::{BatchIdentityChanges, BatchLinkPair, MediaServer, PlayMethod, ServerKind, TimeRange},
+    sync::TelemetryEngine,
+    web::{AppState, build_router},
+};
+
+#[test]
+fn test_jellystat_monolithic_json_import_and_dedup() {
+    let db = Database::open_in_memory().unwrap();
+
+    let jellystat_backup = json!({
+        "jf_users": [
+            {
+                "Id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+                "Name": "jacob",
+                "IsAdministrator": true,
+                "ServerId": "srv_main"
+            }
+        ],
+        "jf_libraries": [
+            {
+                "Id": "11112222-3333-4444-5555-666677778888",
+                "Name": "Movies 4K",
+                "CollectionType": "movies",
+                "total_items": 250
+            }
+        ],
+        "jf_library_items": [
+            {
+                "Id": "99998888-7777-6666-5555-444433332222",
+                "Name": "Dune: Part Two",
+                "Genres": ["Adventure", "Science fiction", "adventure"],
+                "ParentId": "11112222-3333-4444-5555-666677778888",
+                "Type": "Movie",
+                "RunTimeTicks": 99_600_000_000_i64,
+                "Width": 3840,
+                "Height": 2160,
+                "Container": "mkv"
+            }
+        ],
+        "jf_playback_activity": [
+            {
+                "Id": "act_1",
+                "UserId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+                "UserName": "jacob",
+                "NowPlayingItemId": "99998888-7777-6666-5555-444433332222",
+                "NowPlayingItemName": "Dune: Part Two",
+                "PlaybackDuration": 9850,
+                "ActivityDateInserted": "2026-12-20T22:30:00Z",
+                "Client": "Swiftfin",
+                "DeviceName": "Apple TV 4K",
+                "PlayMethod": "DirectPlay",
+                "RemoteEndPoint": "10.0.0.15",
+                "MediaStreams": [
+                    {"Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160, "VideoRange": "HDR10", "BitRate": 48500000},
+                    {"Type": "Audio", "Codec": "truehd"}
+                ]
+            },
+            {
+                "Id": "act_2",
+                "UserId": "a1b2c3d4e5f67890abcdef1234567890",
+                "UserName": "jacob",
+                "NowPlayingItemId": "ep_sev_01",
+                "EpisodeId": "ep_sev_04",
+                "NowPlayingItemName": "Woe's Hollow",
+                "SeriesName": "Severance",
+                "SeasonName": "Season 2",
+                "ParentIndexNumber": 2,
+                "IndexNumber": 4,
+                "PlaybackDuration": 3100,
+                "ActivityDateInserted": "2026-12-21T21:15:00Z",
+                "Client": "Jellyfin Web",
+                "DeviceName": "Firefox",
+                "PlayMethod": "Transcode",
+                "TranscodingInfo": {"VideoCodec": "h264", "AudioCodec": "aac", "Bitrate": 12000000}
+            }
+        ]
+    });
+
+    let payload = serde_json::to_vec(&jellystat_backup).unwrap();
+    let r1 = import_bytes(
+        &db,
+        "jellystat_v1.json",
+        &payload,
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r1.sessions_imported, 2);
+    assert_eq!(r1.sessions_skipped_duplicate, 0);
+    assert_eq!(r1.libraries_imported, 1);
+
+    // Second import of identical backup must skip 100% as duplicates
+    let r2 = import_bytes(
+        &db,
+        "jellystat_v1.json",
+        &payload,
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r2.sessions_imported, 0);
+    assert_eq!(r2.sessions_skipped_duplicate, 2);
+
+    let overview = db.overview_analytics(TimeRange::Days30).unwrap();
+    assert_eq!(overview.total_plays, 2);
+    assert_eq!(overview.total_watch_secs, 9850 + 3100);
+    assert_eq!(overview.transcode_count, 1);
+    let p = &overview.preferences;
+    assert_eq!(p.tagged_secs, 9850);
+    assert_eq!(p.genres.len(), 2);
+    assert_eq!(p.genres[0].seconds, 4925.0);
+    assert_eq!(p.total_secs, 12950);
+    assert_eq!(p.categories.iter().map(|r| r.seconds).sum::<f64>(), 12950.);
+    assert_eq!(p.genres[0].percent, 492500. / 12950.);
+}
+
+#[test]
+fn test_jellystat_jsonl_and_v2_bac_sqlite_import() {
+    let db = Database::open_in_memory().unwrap();
+
+    // 1. Streaming JSONL format
+    let jsonl = concat!(
+        r#"{"table":"jf_users","data":{"user_id":"u_elena","name":"elena","is_admin":false}}"#,
+        "\n",
+        r#"{"table":"jf_playback_activity","data":{"id":501,"user_id":"u_elena","item_id":"m_arrival","item_type":"Movie","item_name":"Arrival","row_played_duration":6900.0,"client":"Findroid","device_name":"Pixel 9","play_method":"DirectPlay","date_created":"2026-12-18T20:00:00Z","played_to_completion":true}}"#,
+        "\n"
+    );
+    let r_jsonl = import_bytes(
+        &db,
+        "backup.jsonl",
+        jsonl.as_bytes(),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r_jsonl.sessions_imported, 1);
+
+    // 2. Jellystat v2 .bac SQLite container format
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    {
+        let bac = Connection::open(tmp.path()).unwrap();
+        bac.execute_batch(
+            "
+            CREATE TABLE jf_users (user_id TEXT, name TEXT, is_admin INTEGER);
+            INSERT INTO jf_users VALUES ('u_marcus', 'marcus', 0);
+            CREATE TABLE jf_playback_activity (
+                id INTEGER PRIMARY KEY,
+                user_id TEXT,
+                item_id TEXT,
+                item_type TEXT,
+                item_name TEXT,
+                series_name TEXT,
+                row_played_duration REAL,
+                client TEXT,
+                device_name TEXT,
+                play_method TEXT,
+                date_created TEXT
+            );
+            INSERT INTO jf_playback_activity VALUES (
+                1, 'u_marcus', 'ep_silo_1', 'Episode', 'The Engineer', 'Silo',
+                2940.0, 'Jellyfin Media Player', 'HTPC', 'DirectStream', '2026-12-19T21:45:00Z'
+            );
+            ",
+        )
+        .unwrap();
+    }
+    let bac_bytes = std::fs::read(tmp.path()).unwrap();
+    let r_bac = import_bytes(
+        &db,
+        "jellystat_v2.bac",
+        &bac_bytes,
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(r_bac.sessions_imported, 1);
+    assert!(r_bac.detected_format.contains("Jellystat SQLite"));
+
+    let h = db.health().unwrap();
+    assert_eq!(h.total_sessions, 2);
+}
+
+#[test]
+fn test_tautulli_plex_sqlite_and_csv_import_plus_user_matching() {
+    let db = Database::open_in_memory().unwrap();
+
+    // First create current Ferrofin server users ("jacob" and "elena")
+    let jacob_cur = db
+        .create_current_user("jacob", Some("Jacob"), true)
+        .unwrap();
+    let elena_cur = db
+        .create_current_user("elena", Some("Elena"), false)
+        .unwrap();
+
+    // Build a realistic Plex `tautulli.db` SQLite database!
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    {
+        let tdb = Connection::open(tmp.path()).unwrap();
+        tdb.execute_batch(
+            "
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                friendly_name TEXT,
+                email TEXT,
+                is_admin INTEGER
+            );
+            INSERT INTO users VALUES (108442, 'jacob_plex', 'Jacob', 'jacob@example.com', 1);
+            INSERT INTO users VALUES (209991, 'plex_roommate_old', 'Roommate Legacy', 'rm@example.com', 0);
+
+            CREATE TABLE library_sections (
+                section_id INTEGER PRIMARY KEY,
+                section_name TEXT,
+                section_type TEXT,
+                count INTEGER
+            );
+            INSERT INTO library_sections VALUES (1, 'Plex Movies', 'movie', 410);
+            INSERT INTO library_sections VALUES (2, 'Plex TV Shows', 'show', 180);
+
+            CREATE TABLE session_history (
+                id INTEGER PRIMARY KEY,
+                started INTEGER,
+                stopped INTEGER,
+                paused_counter INTEGER,
+                user_id INTEGER,
+                user TEXT,
+                ip_address TEXT,
+                platform TEXT,
+                product TEXT,
+                player TEXT,
+                rating_key INTEGER,
+                section_id INTEGER,
+                view_offset INTEGER
+            );
+            CREATE TABLE session_history_metadata (
+                id INTEGER PRIMARY KEY,
+                media_type TEXT,
+                title TEXT,
+                parent_title TEXT,
+                grandparent_title TEXT,
+                parent_media_index INTEGER,
+                media_index INTEGER,
+                year INTEGER,
+                duration INTEGER
+            );
+            CREATE TABLE session_history_media_info (
+                id INTEGER PRIMARY KEY,
+                transcode_decision TEXT,
+                video_codec TEXT,
+                audio_codec TEXT,
+                transcode_video_codec TEXT,
+                video_full_resolution TEXT,
+                container TEXT,
+                bitrate INTEGER
+            );
+
+            INSERT INTO session_history VALUES
+                (10, 1766000000, 1766003200, 200, 108442, 'jacob_plex', '192.168.1.20', 'tvOS', 'Plex for Apple TV', 'Apple TV 4K', 5501, 2, 2950000),
+                (11, 1766004000, 1766011000, 100, 209991, 'plex_roommate_old', '192.168.1.33', 'Chrome', 'Plex Web', 'Chrome Browser', 9901, 1, 6800000);
+
+            INSERT INTO session_history_metadata VALUES
+                (10, 'episode', 'Aldhani', 'Season 1', 'Andor', 1, 4, 2022, 3000000),
+                (11, 'movie', 'Blade Runner 2049', '', '', NULL, NULL, 2017, 9780000);
+
+            INSERT INTO session_history_media_info VALUES
+                (10, 'direct play', 'hevc', 'eac3', '', '4k', 'mkv', 21400),
+                (11, 'transcode', 'hevc', 'truehd', 'h264', '1080p', 'mkv', 12000);
+            ",
+        )
+        .unwrap();
+    }
+
+    let tautulli_bytes = std::fs::read(tmp.path()).unwrap();
+    let report = import_bytes(
+        &db,
+        "tautulli.db",
+        &tautulli_bytes,
+        &ImportOptions {
+            override_server_id: None,
+            auto_match_users: true,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.detected_format, "Tautulli SQLite Database (Plex)");
+    assert_eq!(report.sessions_imported, 2);
+    // `jacob_plex` (friendly_name "Jacob") should have automatically matched into `jacob_cur`!
+    assert_eq!(report.users_auto_matched, 1);
+
+    // Also verify `.db.zip` archived Tautulli backup extracts and imports cleanly!
+    {
+        use std::io::Write;
+        let mut zip_buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("tautulli.backup-20261121190326.sched.db", opts)
+                .unwrap();
+            zw.write_all(&tautulli_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_db = Database::open_in_memory().unwrap();
+        let zip_rep = import_bytes(
+            &zip_db,
+            "tautulli.backup-20261121190326.sched.db.zip",
+            &zip_buf,
+            &ImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(zip_rep.sessions_imported, 2);
+        assert!(zip_rep.detected_format.contains("extracted from ZIP"));
+
+        // Verify a config.ini-only ZIP gives a helpful error message
+        let mut ini_zip = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut ini_zip));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("config.ini", opts).unwrap();
+            zw.write_all(b"[General]\nhttp_port = 8181\n").unwrap();
+            zw.finish().unwrap();
+        }
+        let ini_err = import_bytes(
+            &zip_db,
+            "config.backup-20261122.sched.ini.zip",
+            &ini_zip,
+            &ImportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(ini_err.to_string().contains("config (.ini)"));
+    }
+
+    // Also import a Tautulli CSV row for `elena`
+    let tautulli_csv = "\
+started,stopped,paused_counter,user,friendly_name,platform,product,player,media_type,title,grandparent_title,parent_media_index,media_index,transcode_decision,video_codec,video_resolution\n\
+1766100000,1766102800,0,elena_plex,Elena,Android,Plex for Android,Galaxy Tab,episode,Kassa,Andor,1,1,copy,hevc,1080p\n";
+
+    let csv_report = import_bytes(
+        &db,
+        "tautulli_export.csv",
+        tautulli_csv.as_bytes(),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(csv_report.sessions_imported, 1);
+    assert_eq!(csv_report.users_auto_matched, 1);
+
+    // Verify Elena's unified profile received the Plex DirectStream ("copy") episode
+    let elena_detail = db
+        .user_detail_analytics(&elena_cur.user_id, TimeRange::All)
+        .unwrap()
+        .unwrap();
+    assert_eq!(elena_detail.summary.play_count, 1);
+    assert_eq!(
+        elena_detail.recent_sessions[0].play_method,
+        PlayMethod::DirectStream
+    );
+
+    // Manually match `tautulli:209991` (Roommate Legacy) into `jacob_cur`, verify unified count = 2, then UNLINK and verify restoration!
+    let moved = db
+        .link_user_identity("tautulli:209991", &jacob_cur.user_id, "manual")
+        .unwrap();
+    assert_eq!(moved, 1);
+
+    let jacob_unified = db
+        .user_detail_analytics(&jacob_cur.user_id, TimeRange::All)
+        .unwrap()
+        .unwrap();
+    assert_eq!(jacob_unified.summary.play_count, 2);
+    assert_eq!(jacob_unified.linked_identities.len(), 2);
+
+    // Unlink `tautulli:209991` and verify Jacob drops back to 1 play while `tautulli:209991` regains its 1 play!
+    let restored = db.unlink_user_identity("tautulli:209991").unwrap();
+    assert_eq!(restored, 1);
+
+    let jacob_after = db
+        .user_detail_analytics(&jacob_cur.user_id, TimeRange::All)
+        .unwrap()
+        .unwrap();
+    assert_eq!(jacob_after.summary.play_count, 1);
+    assert_eq!(jacob_after.summary.total_watch_secs, 3000); // (3200 - 200 paused)
+
+    let roommate_after = db
+        .user_detail_analytics("tautulli:209991", TimeRange::All)
+        .unwrap()
+        .unwrap();
+    assert_eq!(roommate_after.summary.play_count, 1);
+
+    // Test Multi-Column Identity Patchbay & Atomic Batch Wire Merging!
+    let patchbay = db.identity_patchbay_data().unwrap();
+    // Should have at least 1 Tautulli import column + 1 Current Server Users target column
+    assert!(patchbay.columns.len() >= 2);
+    assert!(patchbay.columns.last().unwrap().is_target_column);
+
+    let (batch_linked, batch_unlinked, _) = db
+        .apply_batch_identity_changes(&BatchIdentityChanges {
+            links: vec![BatchLinkPair {
+                source_user_id: "tautulli:209991".to_string(),
+                target_user_id: jacob_cur.user_id.clone(),
+            }],
+            unlinks: vec!["tautulli:elena_plex".to_string()],
+        })
+        .unwrap();
+    assert_eq!(batch_linked, 1);
+    assert_eq!(batch_unlinked, 1);
+}
+
+#[tokio::test]
+async fn test_in_process_mock_ferrofin_sync_and_dashboard_routes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    // Spin up an isolated in-process mock Ferrofin server on 127.0.0.1:0 (random ephemeral loopback port)
+    let stream_active = Arc::new(AtomicBool::new(true));
+    let flag = stream_active.clone();
+
+    let mock_ferrofin = Router::new()
+        .route(
+            "/System/Info",
+            get(|| async {
+                Json(json!({
+                    "Id": "ferro_mock_01",
+                    "ServerName": "MockFerrofin",
+                    "ProductName": "Ferrofin Server",
+                    "Version": "0.9.5"
+                }))
+            }),
+        )
+        .route(
+            "/Users/AuthenticateByName",
+            post(|Json(payload): Json<serde_json::Value>| async move {
+                let uname = payload["Username"].as_str().unwrap_or("");
+                let pw = payload["Pw"].as_str().unwrap_or("");
+                if uname == "jacob" && pw == "ferro_admin_pw" {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "User": {
+                                "Id": "f0001111-2222-3333-4444-555566667777",
+                                "Name": "jacob",
+                                "Policy": {"IsAdministrator": true, "IsDisabled": false}
+                            },
+                            "AccessToken": "tok_admin_123",
+                            "ServerId": "ferro_mock_01"
+                        })),
+                    )
+                } else if uname == "elena" && pw == "ferro_viewer_pw" {
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({
+                            "User": {
+                                "Id": "demo:usr_elena",
+                                "Name": "elena",
+                                "Policy": {"IsAdministrator": false, "IsDisabled": false}
+                            },
+                            "AccessToken": "tok_elena_456",
+                            "ServerId": "ferro_mock_01"
+                        })),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({"error": "invalid credentials"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/Users",
+            get(|| async {
+                Json(json!([
+                    {
+                        "Id": "f0001111-2222-3333-4444-555566667777",
+                        "Name": "jacob",
+                        "Policy": {"IsAdministrator": true, "IsDisabled": false}
+                    }
+                ]))
+            }),
+        )
+        .route(
+            "/Library/VirtualFolders",
+            get(|| async {
+                Json(json!([
+                    {"ItemId": "lib_01", "Name": "Movies", "CollectionType": "movies"}
+                ]))
+            }),
+        )
+        .route(
+            "/Items",
+            get(|| async { Json(json!({"TotalRecordCount": 128, "Items":[{"Id":"mov_interstellar","Genres":["Science fiction"]}]})) }),
+        )
+        .route(
+            "/Sessions",
+            get(move || {
+                let is_on = flag.load(Ordering::SeqCst);
+                async move {
+                    if is_on {
+                        Json(json!([
+                            {
+                                "Id": "sess_abc",
+                                "UserId": "f0001111-2222-3333-4444-555566667777",
+                                "UserName": "jacob",
+                                "Client": "Swiftfin",
+                                "DeviceName": "Apple TV",
+                                "RemoteEndPoint": "127.0.0.1",
+                                "PlayState": {
+                                    "PositionTicks": 12_000_000_000_i64,
+                                    "IsPaused": false,
+                                    "PlayMethod": "DirectPlay"
+                                },
+                                "NowPlayingItem": {
+                                    "Id": "mov_interstellar",
+                                    "Name": "Interstellar",
+                                    "Type": "Movie",
+                                    "RunTimeTicks": 100_000_000_000_i64,
+                                    "Container": "mkv",
+                                    "Width": 3840,
+                                    "Height": 2160
+                                }
+                            }
+                        ]))
+                    } else {
+                        Json(json!([]))
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_ferrofin).await;
+    });
+
+    let db = Database::open_in_memory().unwrap();
+    let engine = TelemetryEngine::new(db.clone());
+
+    let srv = MediaServer {
+        id: "test_ferro".to_string(),
+        name: "Test Ferrofin".to_string(),
+        url: format!("http://{addr}"),
+        api_key: "mock_token".to_string(),
+        kind: ServerKind::Auto,
+        detected_product: None,
+        detected_version: None,
+        poll_interval_secs: 12,
+        enabled: true,
+        last_sync_at: None,
+        last_error: None,
+        last_error_at: None,
+        consecutive_failures: 0,
+    };
+    db.upsert_server(&srv).unwrap();
+
+    // 1. Metadata sync detects Ferrofin!
+    let (u_cnt, l_cnt) = engine.sync_server_metadata(&srv).await.unwrap();
+    assert_eq!(u_cnt, 1);
+    assert_eq!(l_cnt, 1);
+    let saved_srv = &db.list_servers().unwrap()[0];
+    assert_eq!(saved_srv.detected_product.as_deref(), Some("Ferrofin"));
+
+    // 2. Poll active session (1 live stream), then stop stream and poll again to flush to SQLite!
+    let live_cnt = engine.poll_server_sessions(saved_srv).await.unwrap();
+    assert_eq!(live_cnt, 1);
+    assert_eq!(engine.active_streams().len(), 1);
+
+    stream_active.store(false, Ordering::SeqCst);
+    let live_cnt_after = engine.poll_server_sessions(saved_srv).await.unwrap();
+    assert_eq!(live_cnt_after, 0);
+    assert_eq!(db.health().unwrap().total_sessions, 1);
+
+    engine.sync_server_metadata(saved_srv).await.unwrap();
+    let prefs = db.overview_analytics(TimeRange::All).unwrap().preferences;
+    assert_eq!(prefs.genres[0].label, "Science fiction");
+    assert_eq!(prefs.tagged_secs, prefs.total_secs);
+
+    // 3. Seed demo telemetry & exercise all HTML & JSON web dashboard endpoints
+    let seeded = seed_demo_data(&db, Some(&engine)).unwrap();
+    assert!(seeded > 50);
+
+    let app = build_router(AppState {
+        db: db.clone(),
+        engine: engine.clone(),
+        require_auth: false,
+    });
+
+    for (uri, expected_marker) in [
+        ("/?range=30d", "calendar-svg"),
+        ("/users?range=30d", "dnd-board"),
+        ("/api/v1/users/patchbay", "\"columns\""),
+        ("/users/demo%3Ausr_jacob?range=90d&days=35", "swimlane-svg"),
+        ("/libraries?range=30d", "Cinema 4K"),
+        ("/media?title=Severance&range=90d", "Episode retention"),
+        ("/telemetry?range=90d", "Local vs remote"),
+        ("/history", "history-filters"),
+        ("/import", "import-upload-form"),
+        ("/api/v1/stats?range=30d", "\"total_plays\""),
+        ("/api/v1/telemetry?range=90d", "\"lan_plays\""),
+        ("/api/v1/export/history.csv", "started_at,ended_at"),
+        ("/api/v1/export/octistat.db", "SQLite format 3"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "Route {uri} failed");
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 20 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body_txt = String::from_utf8_lossy(&body_bytes);
+        assert!(
+            body_txt.contains(expected_marker),
+            "Route {uri} did not contain expected marker '{expected_marker}'"
+        );
+    }
+
+    // 4. Test Ferrofin / Jellyfin `/Users/AuthenticateByName` SSO Login (both Admin & Scoped Viewer!)
+    let admin_auth = engine
+        .authenticate_by_name(&format!("http://{addr}"), "jacob", "ferro_admin_pw")
+        .await
+        .unwrap();
+    assert!(admin_auth.is_admin);
+    assert_eq!(admin_auth.user_id, "f0001111222233334444555566667777");
+
+    let viewer_auth = engine
+        .authenticate_by_name(&format!("http://{addr}"), "elena", "ferro_viewer_pw")
+        .await
+        .unwrap();
+    assert!(!viewer_auth.is_admin);
+
+    let viewer_tok = db
+        .create_media_sso_session(
+            &viewer_auth.username,
+            &viewer_auth.user_id,
+            false,
+            "ferrofin",
+        )
+        .unwrap();
+
+    let authed_app = build_router(AppState {
+        db: db.clone(),
+        engine: engine.clone(),
+        require_auth: true,
+    });
+
+    // Viewer accessing `/` redirects straight to their own `/users/demo%3Ausr_elena` timeline
+    let v_root = authed_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("cookie", format!("octistat_session={viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_root.status(), 303);
+    assert_eq!(
+        v_root.headers().get("location").unwrap(),
+        "/users/demo%3Ausr_elena"
+    );
+
+    // Viewer accessing their own timeline succeeds (`200 OK`)
+    let v_self = authed_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/users/demo%3Ausr_elena")
+                .header("cookie", format!("octistat_session={viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_self.status(), 200);
+
+    // Viewer trying to mutate admin endpoints (`POST /api/v1/demo/purge`) is blocked `403 Forbidden`
+    let v_admin_attempt = authed_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/demo/purge")
+                .header("cookie", format!("octistat_session={viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v_admin_attempt.status(), 403);
+}
+
+#[tokio::test]
+async fn test_first_run_setup_gate_auth_and_postgres_pgdump_import() {
+    let db = Database::open_in_memory().unwrap();
+    let engine = TelemetryEngine::new(db.clone());
+
+    // Test PostgreSQL `pg_dump` (.sql) Jellystat import!
+    let pg_dump = "\
+-- PostgreSQL database dump\n\
+COPY public.jf_users (\"Id\", \"Name\", \"IsAdministrator\") FROM stdin;\n\
+u_pg_01\tjacob\tt\n\
+\\.\n\
+COPY public.jf_libraries (\"Id\", \"Name\", \"CollectionType\") FROM stdin;\n\
+lib_pg_1\t4K Movies\tmovies\n\
+\\.\n\
+COPY public.jf_playback_activity (\"Id\", \"UserId\", \"UserName\", \"NowPlayingItemId\", \"NowPlayingItemName\", \"PlaybackDuration\", \"ActivityDateInserted\", \"Client\", \"DeviceName\", \"PlayMethod\", \"MediaStreams\", \"RemoteEndPoint\") FROM stdin;\n\
+pg_act_1\tu_pg_01\tjacob\tmov_1\tOppenheimer\t10500\t2026-12-22 20:00:00+00\tSwiftfin\tApple TV\tDirectPlay\t[{\"Type\":\"Video\",\"Codec\":\"hevc\",\"Width\":3840,\"Height\":2160,\"VideoRange\":\"HDR10\"}]\t192.168.1.55\n\
+\\.\n";
+
+    let rep = import_bytes(
+        &db,
+        "jellystat_dump.sql",
+        pg_dump.as_bytes(),
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep.detected_format, "Jellystat PostgreSQL Dump (.sql)");
+    assert_eq!(rep.sessions_imported, 1);
+    assert_eq!(rep.users_imported, 1);
+
+    // Test First-Run Setup Gate (`require_auth: true`)!
+    let app = build_router(AppState {
+        db: db.clone(),
+        engine,
+        require_auth: true,
+    });
+
+    // 1. `/api/v1/health` must be 200 OK and report `"setup_required":true` BEFORE setup!
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), 200);
+    let h_body = axum::body::to_bytes(health_resp.into_body(), 65536)
+        .await
+        .unwrap();
+    let h_json: serde_json::Value = serde_json::from_slice(&h_body).unwrap();
+    assert_eq!(h_json["setup_required"], serde_json::Value::Bool(true));
+
+    // 2. Unconfigured `GET /` must redirect to `/setup`!
+    let root_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), 303);
+    assert_eq!(root_resp.headers().get("location").unwrap(), "/setup");
+
+    // 3. Complete setup via DB/auth and verify API key access works while anonymous `/` redirects to `/login`
+    let session_tok = db.create_initial_admin("admin", "StrongPass123!").unwrap();
+    let api_key = db.create_api_token("CI Test").unwrap();
+
+    let anon_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(anon_resp.status(), 303);
+    assert_eq!(anon_resp.headers().get("location").unwrap(), "/login");
+
+    let cookie_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("cookie", format!("octistat_session={session_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cookie_resp.status(), 200);
+
+    let key_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/stats")
+                .header("x-octistat-key", api_key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(key_resp.status(), 200);
+
+    // 4. Verify legacy v2 `auth_sessions` (`admin_id INTEGER NOT NULL`) auto-migrates cleanly for SSO!
+    let tmp_db = tempfile::NamedTempFile::new().unwrap();
+    {
+        let raw_conn = Connection::open(tmp_db.path()).unwrap();
+        raw_conn
+            .execute_batch(
+                "
+                CREATE TABLE auth_sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    admin_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+    }
+    let upgraded_db = Database::open(tmp_db.path()).unwrap();
+    let sso_tok = upgraded_db
+        .create_media_sso_session("jacob", "uid_123", true, "ferrofin")
+        .unwrap();
+    assert!(
+        upgraded_db
+            .validate_session_principal(&sso_tok)
+            .unwrap()
+            .is_some()
+    );
+}
+
+async fn serve_mock(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn movie(session: &str, seconds: i64) -> Value {
+    json!({
+        "Id": session, "UserId": "viewer", "UserName": "Alice",
+        "PlayState": {"PositionTicks": seconds * 10_000_000, "IsPaused": false},
+        "NowPlayingItem": {
+            "Id": "movie", "Name": "First Film", "Type": "Movie",
+            "RunTimeTicks": 72_000_000_000_i64
+        }
+    })
+}
+
+struct Recorder {
+    db: Database,
+    engine: TelemetryEngine,
+    server: MediaServer,
+    response: tokio::sync::watch::Sender<(StatusCode, Value)>,
+}
+
+impl Recorder {
+    async fn new(db: Database) -> Self {
+        let (response, rx) = tokio::sync::watch::channel((StatusCode::OK, json!([])));
+        let url = serve_mock(
+            Router::new()
+                .route(
+                    "/Sessions",
+                    get(move || {
+                        let (status, body) = rx.borrow().clone();
+                        async move { (status, Json(body)) }
+                    }),
+                )
+                .route(
+                    "/System/Info",
+                    get(|| async { Json(json!({"ProductName": "Jellyfin", "Version": "10"})) }),
+                )
+                .route("/Users", get(|| async { Json(json!([])) }))
+                .route("/Library/VirtualFolders", get(|| async { Json(json!([])) })),
+        )
+        .await;
+        let server = MediaServer::new(
+            "Local mock".into(),
+            &url,
+            "mock-token".into(),
+            ServerKind::Auto,
+        );
+        db.upsert_server(&server).unwrap();
+        let engine = TelemetryEngine::new(db.clone());
+        Self {
+            db,
+            engine,
+            server,
+            response,
+        }
+    }
+
+    async fn poll(&self, body: Value) -> usize {
+        self.response.send_replace((StatusCode::OK, body));
+        self.engine
+            .poll_server_sessions(&self.server)
+            .await
+            .unwrap()
+    }
+
+    fn history(&self) -> (String, i64) {
+        assert_eq!(self.db.health().unwrap().total_sessions, 1);
+        self.db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT fingerprint, duration_secs FROM playback_sessions",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap()
+    }
+
+    fn app(&self) -> Router {
+        build_router(AppState {
+            db: self.db.clone(),
+            engine: self.engine.clone(),
+            require_auth: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn live_history_survives_restart_and_recovers_playhead_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recorder.db");
+    let mut rec = Recorder::new(Database::open(&path).unwrap()).await;
+    assert_eq!(rec.poll(json!([movie("player", 10)])).await, 1);
+    let (fingerprint, duration) = rec.history();
+    assert_eq!(duration, 10);
+
+    // Backdate the checkpoint instead of waiting through an actual outage. No shutdown flush.
+    rec.db
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE live_sessions SET last_seen_epoch = last_seen_epoch - 100,
+             state_json = json_set(state_json, '$.last_seen_at', ?1)",
+                [(chrono::Utc::now() - chrono::Duration::seconds(100)).to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rec.engine = TelemetryEngine::new(rec.db.clone());
+    assert_eq!(rec.engine.active_streams()[0].position_secs, 10);
+    // Only 70 of the missing 100 seconds were watched.
+    assert_eq!(rec.poll(json!([movie("player", 80)])).await, 1);
+    assert_eq!(rec.history(), (fingerprint.clone(), 80));
+
+    rec.engine.flush_for_shutdown().await;
+    let server = rec.server.clone();
+    let response = rec.response.clone();
+    drop(rec);
+    let db = Database::open(&path).unwrap();
+    let engine = TelemetryEngine::new(db.clone());
+    assert_eq!(engine.active_streams()[0].active_watch_secs, 80);
+    response.send_replace((StatusCode::OK, json!([])));
+    assert_eq!(engine.poll_server_sessions(&server).await.unwrap(), 0);
+    assert!(db.load_live_session_checkpoints().unwrap().is_empty());
+    assert_eq!(db.health().unwrap().total_sessions, 1);
+    db.with_conn(|conn| {
+        let saved: String =
+            conn.query_row("SELECT fingerprint FROM playback_sessions", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(saved, fingerprint);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn late_ferrofin_detection_corrects_in_progress_history() {
+    let url = serve_mock(
+        Router::new()
+            .route(
+                "/Sessions",
+                get(|| async { Json(json!([movie("first", 12)])) }),
+            )
+            .route(
+                "/System/Info",
+                get(|| async { Json(json!({"productName": "Ferrofin"})) }),
+            ),
+    )
+    .await;
+    let server = MediaServer::new("Local".into(), &url, "mock".into(), ServerKind::Auto);
+    let db = Database::open_in_memory().unwrap();
+    db.upsert_server(&server).unwrap();
+    let engine = TelemetryEngine::new(db.clone());
+    engine.poll_server_sessions(&server).await.unwrap();
+    // Detection succeeds before the deliberately unavailable /Users endpoint.
+    assert!(engine.sync_server_metadata(&server).await.is_err());
+    engine.poll_server_sessions(&server).await.unwrap();
+    assert_eq!(engine.active_streams()[0].server_kind, "Ferrofin");
+    assert_eq!(db.health().unwrap().total_sessions, 1);
+    db.with_conn(|conn| {
+        let source: String =
+            conn.query_row("SELECT source FROM playback_sessions", [], |r| r.get(0))?;
+        assert_eq!(source, "live_ferrofin");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn client_id_rotation_preserves_one_live_record() {
+    let rec = Recorder::new(Database::open_in_memory().unwrap()).await;
+    rec.poll(json!([movie("old", 12)])).await;
+    let (fingerprint, _) = rec.history();
+    assert_eq!(
+        rec.poll(json!([{"Id":"old"}, movie("rotated", 14)])).await,
+        1
+    );
+    assert_eq!(rec.history(), (fingerprint.clone(), 14));
+    assert_eq!(
+        rec.engine.active_streams()[0].jellyfin_session_id,
+        "rotated"
+    );
+    let states = rec.db.load_live_session_checkpoints().unwrap();
+    assert_eq!(states.len(), 1);
+    let state: Value = serde_json::from_str(&states[0]).unwrap();
+    assert_eq!(state["jellyfin_session_id"], "rotated");
+    assert_eq!(state["fingerprint"], fingerprint);
+    // Two simultaneously visible clients must remain distinct.
+    assert_eq!(
+        rec.poll(json!([movie("second", 12), movie("rotated", 16)]))
+            .await,
+        2
+    );
+    assert_eq!(rec.db.health().unwrap().total_sessions, 2);
+}
+
+#[tokio::test]
+async fn reconnect_after_empty_poll_and_short_restart_preserve_progress() {
+    let mut rec = Recorder::new(Database::open_in_memory().unwrap()).await;
+    rec.poll(json!([movie("first", 10)])).await;
+    let (fingerprint, _) = rec.history();
+    rec.engine = TelemetryEngine::new(rec.db.clone());
+    rec.poll(json!([movie("first", 16)])).await;
+    assert_eq!(rec.history(), (fingerprint.clone(), 16));
+    assert_eq!(rec.poll(json!([])).await, 0);
+    assert!(rec.db.load_live_session_checkpoints().unwrap().is_empty());
+    rec.poll(json!([movie("second", 18)])).await;
+    assert_eq!(rec.history(), (fingerprint, 18));
+}
+
+#[tokio::test]
+async fn failed_checkpoint_rolls_back_history_and_preserves_prior_session_id() {
+    let rec = Recorder::new(Database::open_in_memory().unwrap()).await;
+    rec.poll(json!([movie("first", 10)])).await;
+    let before = rec.history();
+    let checkpoints = rec.db.load_live_session_checkpoints().unwrap();
+    rec.db
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_checkpoint BEFORE INSERT ON live_sessions
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rec.response
+        .send_replace((StatusCode::OK, json!([movie("second", 15)])));
+    assert!(rec.engine.poll_server_sessions(&rec.server).await.is_err());
+    assert_eq!(rec.history(), before);
+    assert_eq!(rec.db.load_live_session_checkpoints().unwrap(), checkpoints);
+}
+
+#[tokio::test]
+async fn mixed_schema_and_malformed_entries_are_isolated() {
+    let rec = Recorder::new(Database::open_in_memory().unwrap()).await;
+    let body = json!({"Items": [
+        null, "bad", {"Id":"idle"}, {"id":"missing", "nowPlayingItem":{}},
+        {"Id":"wrong-type","NowPlayingItem":42},
+        movie("pascal", 11),
+        {"id":"camel","userId":"user2","userName":"Bob",
+         "playState":{"positionTicks": 165000000.0, "isPaused":"false","playMethod":"Transcode"},
+         "nowPlayingItem":{"id":"b","name":"Second Film","type":"Movie",
+                           "runTimeTicks":"36000000000.0","width":"1920"}}
+    ]});
+    assert_eq!(rec.poll(body).await, 2);
+    assert_eq!(rec.db.health().unwrap().total_sessions, 2);
+    let streams = rec.engine.active_streams();
+    let camel = streams.iter().find(|s| s.username == "Bob").unwrap();
+    assert_eq!((camel.position_secs, camel.runtime_secs), (16, 3600));
+    assert_eq!(camel.play_method, PlayMethod::Transcode);
+    assert!(
+        streams
+            .iter()
+            .any(|s| s.username == "Alice" && s.position_secs == 11)
+    );
+    assert!(rec.db.list_servers().unwrap()[0].last_error.is_none());
+}
+
+#[tokio::test]
+async fn failed_polls_preserve_last_success_until_sessions_recover() {
+    let rec = Recorder::new(Database::open_in_memory().unwrap()).await;
+    rec.poll(json!([movie("live", 13)])).await;
+    let last_success = rec.db.list_servers().unwrap()[0].last_sync_at.unwrap();
+    rec.response
+        .send_replace((StatusCode::UNAUTHORIZED, json!({})));
+    for n in 1..=2 {
+        assert!(rec.engine.poll_server_sessions(&rec.server).await.is_err());
+        // A successful metadata sync must not mask a playback failure.
+        rec.engine.sync_server_metadata(&rec.server).await.unwrap();
+        let server = &rec.db.list_servers().unwrap()[0];
+        assert_eq!(server.consecutive_failures, n);
+        assert_eq!(server.last_sync_at, Some(last_success));
+        assert!(server.last_error.as_deref().unwrap().contains("401"));
+        assert!(server.last_error_at.is_some());
+        assert_eq!(rec.engine.active_streams().len(), 1);
+    }
+    let page = get_text(&rec.app(), "/import").await;
+    assert!(page.contains("Recording error") && page.contains("Check server connections"));
+    assert!(page.contains("2 consecutive failed polls") && page.contains("401 Unauthorized"));
+    let health = get_health(&rec.app()).await;
+    assert_eq!(health["recording"]["errored_servers"], 1);
+    assert_eq!(health["recording"]["healthy_servers"], 0);
+    assert!(!health.to_string().contains("mock-token"));
+    rec.poll(json!([movie("live", 18)])).await;
+    let server = &rec.db.list_servers().unwrap()[0];
+    assert_eq!(server.consecutive_failures, 0);
+    assert!(server.last_error.is_none() && server.last_error_at.is_none());
+    assert!(server.last_sync_at.unwrap() >= last_success);
+    assert_eq!(rec.db.health().unwrap().total_sessions, 1);
+}
+
+async fn get_text(app: &Router, uri: &str) -> String {
+    let response = app
+        .clone()
+        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+async fn get_health(app: &Router) -> Value {
+    serde_json::from_str(&get_text(app, "/api/v1/health").await).unwrap()
+}
+
+async fn submit(app: &Router, uri: &str, data: &str) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(uri)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(data.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER, "{uri}");
+    response.headers()["location"].to_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn setup_provisions_and_admin_login_reuses_verified_key_or_falls_back() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    for supported in [true, false] {
+        let creations = Arc::new(AtomicUsize::new(0));
+        let mut router = Router::new()
+            .route(
+                "/Users/AuthenticateByName",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "user": {"id":"account","name":body["Username"],
+                                 "policy":{"isAdministrator":body["Username"] == "admin"}},
+                        "accessToken":"session-token","serverId":"mock"
+                    }))
+                }),
+            )
+            .route(
+                "/System/Info",
+                get(|headers: HeaderMap| async move {
+                    if headers["x-emby-token"] == "permanent" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    }
+                }),
+            );
+        if supported {
+            let gets = creations.clone();
+            let posts = creations.clone();
+            router = router.route(
+                "/Auth/Keys",
+                get(move || {
+                    let exists = gets.load(Ordering::SeqCst) != 0;
+                    async move {
+                        if exists {
+                            Json(
+                                json!({"Items":[{"AppName":"Octistat","AccessToken":"permanent"}]}),
+                            )
+                        } else {
+                            Json(json!({"Items":[]}))
+                        }
+                    }
+                })
+                .post(
+                    move |headers: HeaderMap, uri: axum::http::Uri| async move {
+                        if headers["x-emby-token"] != "session-token"
+                            || !uri.query().unwrap_or_default().contains("app=Octistat")
+                        {
+                            return StatusCode::BAD_REQUEST;
+                        }
+                        posts.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            );
+        }
+        let url = serve_mock(router).await;
+        let db = Database::open_in_memory().unwrap();
+        let app = build_router(AppState {
+            engine: TelemetryEngine::new(db.clone()),
+            db: db.clone(),
+            require_auth: true,
+        });
+        let setup = format!("server_url={url}&username=admin&password=pw&api_key=%20");
+        assert!(
+            submit(&app, "/setup/media-server", &setup)
+                .await
+                .starts_with("/import")
+        );
+        let expected = if supported {
+            "permanent"
+        } else {
+            "session-token"
+        };
+        let mut server = db.list_servers().unwrap().remove(0);
+        assert_eq!(server.api_key, expected);
+        assert_eq!(server.poll_interval_secs, 5);
+        server.api_key = "expired".into();
+        db.upsert_server(&server).unwrap();
+        db.record_server_poll_error(&server.id, "401").unwrap();
+        db.set_allow_viewer_login(true).unwrap();
+        submit(&app, "/login", "username=viewer&password=pw").await;
+        assert_eq!(db.list_servers().unwrap()[0].api_key, "expired");
+        assert_eq!(
+            submit(&app, "/login", "username=admin&password=pw").await,
+            "/"
+        );
+        let healed = &db.list_servers().unwrap()[0];
+        assert_eq!(healed.api_key, expected);
+        assert!(healed.last_error.is_none() && healed.last_error_at.is_none());
+        assert_eq!(healed.consecutive_failures, 0);
+        assert_eq!(creations.load(Ordering::SeqCst), usize::from(supported));
+    }
+}
+
+#[tokio::test]
+async fn resaving_url_polls_in_place_and_pause_and_delete_finalize_sessions() {
+    let rec = Recorder::new(Database::open_in_memory().unwrap()).await;
+    let app = rec.app();
+    rec.response
+        .send_replace((StatusCode::OK, json!([movie("a", 15)])));
+    let form = format!(
+        "name=Renamed&url=%20{}///&kind=auto&api_key=new&enabled=1&poll_interval_secs=1",
+        rec.server.url
+    );
+    let result = submit(&app, "/api/v1/servers/upsert", &form).await;
+    assert!(result.contains("Connected") && result.contains("Jellyfin"));
+    let servers = rec.db.list_servers().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].id, rec.server.id);
+    assert_eq!(servers[0].api_key, "new");
+    assert_eq!(servers[0].poll_interval_secs, 2);
+    assert_eq!(rec.engine.active_streams().len(), 1);
+    let id = format!("server_id={}", rec.server.id);
+    submit(&app, "/api/v1/servers/toggle", &id).await;
+    assert!(rec.engine.active_streams().is_empty());
+    assert!(rec.db.load_live_session_checkpoints().unwrap().is_empty());
+    assert!(get_text(&app, "/").await.contains("Recording inactive"));
+    assert_eq!(get_health(&app).await["recording"]["enabled_servers"], 0);
+    // A delayed response to a pre-pause request cannot resurrect the stream.
+    assert!(rec.engine.poll_server_sessions(&servers[0]).await.is_err());
+    assert!(rec.engine.active_streams().is_empty());
+
+    rec.response
+        .send_replace((StatusCode::OK, json!([movie("b", 15)])));
+    submit(&app, "/api/v1/servers/toggle", &id).await;
+    rec.engine.poll_server_sessions(&servers[0]).await.unwrap();
+    submit(&app, "/api/v1/servers/delete", &id).await;
+    assert!(rec.engine.active_streams().is_empty());
+    assert!(rec.db.load_live_session_checkpoints().unwrap().is_empty());
+    assert!(rec.db.list_servers().unwrap().is_empty());
+    assert_eq!(rec.db.health().unwrap().total_sessions, 2);
+}
+
+#[tokio::test]
+async fn supervisor_reports_health_and_shutdown_closes_event_streams() {
+    use tokio::time::{Duration, timeout};
+    let rec = Recorder::new(Database::open_in_memory().unwrap()).await;
+    let app = rec.app();
+    let initial = get_health(&app).await;
+    assert_eq!(initial["status"], "ok");
+    assert_eq!(initial["setup_required"], false);
+    assert!(initial["database"].is_object());
+    assert_eq!(initial["recording"]["active"], false);
+    assert!(initial["recording"]["heartbeat_age_secs"].is_null());
+
+    // An unresponsive second server must not hold up a config change or shutdown.
+    let slow_url =
+        serve_mock(Router::new().route("/Sessions", get(std::future::pending::<StatusCode>))).await;
+    let slow = MediaServer::new(
+        "Slow".into(),
+        &slow_url,
+        "mock".into(),
+        ServerKind::Jellyfin,
+    );
+    rec.db.upsert_server(&slow).unwrap();
+    let mut updates = rec.engine.subscribe_events();
+    let task = rec.engine.clone().spawn_background_loop();
+    let limit = Duration::from_secs(3);
+    timeout(limit, updates.recv()).await.unwrap().unwrap();
+    rec.response
+        .send_replace((StatusCode::OK, json!([movie("a", 12)])));
+    rec.engine.notify_servers_changed();
+    timeout(limit, updates.recv()).await.unwrap().unwrap();
+
+    let health = get_health(&app).await;
+    let status = &health["recording"];
+    assert_eq!(status["active"], true);
+    assert_eq!(status["loop_alive"], true);
+    assert!(status["heartbeat_age_secs"].as_i64().unwrap() <= 3);
+    assert_eq!(status["enabled_servers"], 2);
+    assert_eq!(status["healthy_servers"], 1);
+    assert_eq!(status["errored_servers"], 0);
+    assert_eq!(status["active_streams"], 1);
+    let events = app
+        .clone()
+        .oneshot(Request::get("/api/v1/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(events.status(), StatusCode::OK);
+    rec.engine.request_shutdown();
+    timeout(limit, task).await.unwrap().unwrap();
+    timeout(limit, to_bytes(events.into_body(), 4096))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(get_health(&app).await["recording"]["loop_alive"], false);
+}

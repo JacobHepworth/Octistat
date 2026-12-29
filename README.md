@@ -1,0 +1,131 @@
+<img src="src/ui/octistat.svg" alt="Octistat octopus with a rising bar chart" width="88" height="88">
+
+# Octistat
+
+**0.1.0**
+
+Octistat is a self-hosted playback dashboard for Jellyfin and Ferrofin. See who’s watching, what’s transcoding, and how viewing habits change over time. Bring in history from Jellystat, Tautulli, or Jellyfin Playback Reporting.
+
+The Rust server ships as one executable with embedded styles, JavaScript, icons, and charts. It stores playback data in SQLite. No separate database server, frontend build, or CDN is required.
+
+> **Alpha release.** Expect changes to the interface, API, and database schema. Keep a database snapshot before upgrading or importing large archives. Try the demo with a separate database before connecting a live server.
+
+## Quick start
+
+### Docker Compose
+
+Install Docker with Compose and run the following commands.
+
+```sh
+git clone https://github.com/JacobHepworth/Octistat.git
+cd Octistat
+docker compose up -d --build
+```
+
+Open [initial setup](http://localhost:8097/setup). Sign in with a media server administrator account or create a local administrator for offline archives. Use a server address reachable from the container. Inside the container, `localhost` points to Octistat itself.
+
+Compose builds the image locally, publishes port `8097`, and stores `/data/octistat.db` in the `octistat_data` volume. Set `OCTISTAT_PORT` to change the host port. Use `docker compose logs -f octistat` to follow startup and `docker compose down` to stop the service. Keep the named volume when upgrading.
+
+### Local build
+
+Use a current stable Rust toolchain with Cargo and a C compiler for bundled SQLite. Run these commands from the repository root.
+
+```sh
+cargo build --release --locked
+cargo run --release --locked -- --bind 127.0.0.1:8097
+```
+
+Open [setup](http://127.0.0.1:8097/setup). The default local database is `octistat.db` in the working directory. Override it with `--db` or `OCTISTAT_DB`. The default bind address without an override is `0.0.0.0:8097`.
+
+For a disposable demo, stop any instance using this port and run the following command without server credentials in the environment.
+
+```sh
+cargo run --locked -- --bind 127.0.0.1:8097 --db ":memory:" --seed-demo --no-auth
+```
+
+Open [Overview](http://127.0.0.1:8097/). This command disables sign-in for the local demo and discards the data on exit. Never expose a no-auth instance to other users.
+
+## Explore the dashboard
+
+| Page | What you can do |
+| --- | --- |
+| Overview | Expand a stream for playback details, switch between daily hours and session counts, and inspect peak load. |
+| Users | Compare viewers, match imported accounts, and inspect a viewer’s timeline, habits, and preferences. |
+| Libraries | Compare collections and open a title to review viewers, episode retention, and playback history. |
+| Network | Review bandwidth, local and remote traffic, client devices, and transcode causes. |
+| History | Search sessions, filter by viewer, media, method, or source, and expand a row for original account and device details. |
+| Imports & servers | Connect servers, configure viewer access, manage imports, set up webhooks and API keys, and download SQLite snapshots. |
+
+### Viewing preferences
+
+Overview and individual timelines rank genres and media categories by watch time in the selected period. Each session contributes its full duration to one media category. Genres share that time equally. A 60-minute movie tagged Drama and Mystery contributes 30 minutes to each genre.
+
+The denominator is **all watch time**. A coverage indicator shows how much has genre tags. Untagged sessions still contribute to media categories. Octistat reads tags supplied by playback and import metadata. During server metadata sync it also checks up to 50 watched items missing tags, including parent series when available. An archive without genre metadata may have only category statistics.
+
+The same breakdown is available as `preferences` on `GET /api/v1/stats?range=30d` and `GET /api/v1/users/{id}?range=30d`. It includes `total_secs`, `tagged_secs`, and ranked `genres` and `categories` with seconds and percentages.
+
+Time ranges use rolling windows. Daily charts use UTC dates and can omit a partial day at the start of a window. Historical archives use their latest recorded activity as the reference when the last session is over 36 hours old.
+
+## Import history
+
+Choose **Imports & servers → Import history**. Select or drop one or more files, review account matching, then run the import.
+
+| Source | Formats |
+| --- | --- |
+| Jellystat | JSON, JSONL, SQLite BAC, PostgreSQL SQL dumps |
+| Tautulli | SQLite database, CSV history, JSON exports |
+| Jellyfin Playback Reporting | CSV or TSV, or pull from a connected server with the plugin installed |
+
+For large files, use the CLI with the intended database path.
+
+```sh
+cargo run --release --locked -- --db octistat.db import backups/tautulli.db
+cargo run --release --locked -- --db octistat.db import backups/jellystat.json --no-auto-match
+```
+
+Use **Users → Match accounts** to review suggested links, drag or select an account and its destination, then save. Original usernames and IDs are retained. Reimporting the same sessions skips duplicates.
+
+## Recording and configuration
+
+### Headless recording
+
+To start recording before anyone opens the dashboard, pass one URL and API key pair to the process or set them in the environment used by Docker Compose.
+
+| Server | URL | API key |
+| --- | --- | --- |
+| Auto-detect | `OCTISTAT_SERVER_URL` | `OCTISTAT_API_KEY` |
+| Ferrofin | `FERROFIN_URL` | `FERROFIN_API_KEY` |
+| Jellyfin | `JELLYFIN_URL` | `JELLYFIN_API_KEY` |
+
+Use the server base URL, including any reverse proxy path. Set `OCTISTAT_SERVER_NAME` for a custom label and `OCTISTAT_POLL_INTERVAL` for a polling interval in seconds. The default is 5 seconds and the allowed range is 2–120.
+
+Each boot updates and enables the matching URL, so an environment key replaces any key saved in the dashboard. Remove the bootstrap settings after the first boot if you want later dashboard changes to persist. Sign in at `/login` with a media server administrator account. Keep API keys out of source control.
+
+For interactive setup, leaving the API key blank lets Octistat reuse or create a dedicated key. Servers without `/Auth/Keys` use the administrator's sign-in token. If that token expires, signing in again as a media server administrator refreshes the recording credentials.
+
+### Checking capture
+
+`GET /api/v1/health` reports process and database health separately from `recording`. A recorder is active when the supervisor heartbeat is at most 30 seconds old and at least one enabled server has polled successfully with no current error. A server awaiting its first poll counts only toward `enabled_servers`. Zero active streams can mean nobody is watching. Check `errored_servers` for partial outages and open **Imports & servers** for details.
+
+Octistat checkpoints live playback to SQLite on each poll, updates history during playback, and flushes checkpoints on Ctrl+C or SIGTERM. Keep the `/data` volume across container replacements.
+
+## Backups and access
+
+- Download a SQLite snapshot under **Imports & servers → Database** for a complete backup. Treat snapshots, server keys, webhook URLs, user history, and exports as private.
+- History CSV and JSON exports contain up to 5,000 sessions independent of page filters. JSON includes users and account links. Keep a database snapshot for recovery.
+- Keep the dashboard on a trusted network and complete setup before making it accessible. Sign in at `/login`. Administrators can enable personal timeline access for viewers. Automation can use `X-Octistat-Key`.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+docker compose config --quiet
+```
+
+The server routes live in `src/web.rs`. Page templates and embedded assets are in `src/ui/`. Playback recording, data imports, and preference aggregation live in `src/sync.rs`, `src/importer.rs`, and `src/preferences.rs`. Integration tests use local mock servers and isolated databases.
+
+## License
+
+[MIT](LICENSE)

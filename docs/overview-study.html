@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Octistat · Overview design study</title>
+<style>
+  :root {
+    color-scheme:dark;
+    --canvas:#131517; --panel:#1b1e21; --line:#34393e; --ink:#f0f2f3;
+    --sub:#a7afb7; --accent:#74d6bd; --tv:#74d6bd; --film:#86a6df; --audio:#e6bf83;
+    background:var(--canvas); color:var(--ink);
+    font:14px/20px system-ui,sans-serif; font-variant-numeric:tabular-nums;
+  }
+  * { box-sizing:border-box }
+  body,h1,h2,p,dl,dd,figure { margin:0 }
+  body { display:grid; grid-template-columns:208px minmax(0,1fr); min-height:100vh }
+  h1,h2,b,strong,th { font-weight:600 }
+  h1 { font-size:24px; line-height:32px; letter-spacing:-.035em }
+  h2 { font-size:16px; line-height:24px; letter-spacing:-.018em }
+  button { border:0; background:none; color:inherit; font:inherit; padding:0 }
+  button,summary { cursor:pointer }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+  button:hover,summary:hover { color:var(--ink); background:#262a2e }
+  small,.sub,dt,footer { color:var(--sub); font-size:12px; line-height:16px }
+  .line,.brand,.nav-item,.name,.key { display:flex; align-items:center; gap:12px }
+  .line { justify-content:space-between; flex-wrap:wrap }
+  svg { flex:none; width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round }
+  aside { background:#17191c; border-right:1px solid var(--line); padding:24px 12px }
+  .brand { padding:0 12px; font-weight:600; font-size:19px; letter-spacing:-.04em; gap:9px }
+  .brand svg { width:29px; height:29px; color:var(--accent) }
+  #menu { display:none }
+  #destinations { margin:32px 0 0; padding:0; list-style:none }
+  .nav-item { padding:10px 12px; margin:3px 0; font-weight:500; color:#b5bdc5; border-radius:6px }
+  .current { background:#223632; color:var(--accent); font-weight:600 }
+  .nav-item:last-child { margin-top:22px }
+  main { width:100%; max-width:1536px; margin:0 auto; padding:24px clamp(24px,2.4vw,32px) }
+  header { margin-bottom:24px }
+  .status,.live { display:inline-flex; align-items:center; gap:8px; color:var(--sub); font-size:13px }
+  .status:before,.live:before { content:""; width:7px; height:7px; border-radius:50%; background:currentColor }
+  .live:before { background:var(--accent) }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px }
+  .live-head { padding:14px 20px }
+  .stream { border-top:1px solid var(--line) }
+  .stream summary {
+    display:grid; align-items:center; gap:16px; padding:12px 20px;
+    grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) 112px 100px minmax(100px,.7fr) 16px;
+    list-style:none; font-size:13px;
+  }
+  .stream summary::-webkit-details-marker { display:none }
+  .stream:last-child summary { border-radius:0 0 8px 8px }
+  .name { gap:14px; font-size:14px; font-weight:500 }
+  .name svg { width:20px; height:20px; color:var(--sub) }
+  .stream small { display:block; font-weight:400; margin-top:2px }
+  .speed { text-align:right }
+  .bar { display:flex; align-items:center; gap:10px; text-align:right }
+  progress { width:100%; min-width:0; height:5px; border:0; border-radius:3px; overflow:hidden; appearance:none; background:#42494f }
+  progress::-webkit-progress-bar { background:#42494f }
+  progress::-webkit-progress-value { background:var(--accent) }
+  progress::-moz-progress-bar { background:var(--accent) }
+  .arrow { color:var(--sub); width:16px; height:16px }
+  [open] .arrow { transform:rotate(180deg) }
+  .extra { color:#c4cbd2; font-size:13px; padding:8px 20px 16px 54px; overflow-wrap:anywhere }
+  .activity { margin:26px 0 12px }
+  .range { display:flex; gap:4px; align-items:center; color:var(--sub); font-size:13px }
+  .range span { padding:5px 11px; border-radius:5px }
+  .range .selected { color:var(--ink); background:#343b40; font-weight:600 }
+  dl { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); padding:18px 0 }
+  dl>div { padding:0 20px }
+  dl>div+div { border-left:1px solid var(--line) }
+  dt { font-size:13px; line-height:20px }
+  dd { font-weight:600; font-size:26px; line-height:32px; letter-spacing:-.03em; margin:3px 0 }
+  dd span { color:var(--sub); font-weight:400; font-size:18px }
+  figure { border-top:1px solid var(--line); padding:16px 20px }
+  .switch { display:flex; border-radius:6px; padding:3px; gap:2px; background:#101214; font-size:13px; color:var(--sub) }
+  .switch button { border-radius:4px; padding:4px 12px }
+  .switch [aria-pressed=true] { background:#343b40; color:var(--ink); font-weight:600 }
+  .key { gap:16px; color:var(--sub); font-size:12px; margin:8px 0 }
+  .key span { display:flex; align-items:center; gap:6px }
+  .key span:before { content:""; width:9px; height:9px; border-radius:2px; background:var(--color) }
+  .plot { position:relative; height:clamp(150px,20vh,215px); margin:18px 0 30px 36px; font-size:12px; color:var(--sub) }
+  .gridline { position:absolute; width:100%; height:1px; background:var(--line) }
+  .gridline span { position:absolute; right:calc(100% + 9px); top:-10px; white-space:nowrap }
+  .series { display:flex; position:absolute; inset:0; justify-content:space-around }
+  .day { position:relative; display:flex; flex-direction:column-reverse; width:64%; max-width:26px; margin:0 min(.45vw,10px) }
+  .day i { background:var(--color) }
+  .day i:last-of-type { border-radius:2px 2px 0 0 }
+  .day span { position:absolute; top:calc(100% + 7px); left:50%; transform:translateX(-50%); white-space:nowrap }
+  .day:last-child span { left:auto; right:0; transform:none }
+  .values { margin-top:16px }
+  .values summary { color:var(--sub); font-size:13px; width:fit-content; padding:6px 0 }
+  .scroll { overflow-x:auto }
+  table { border-collapse:collapse; width:100%; font-size:13px; white-space:nowrap }
+  th,td { text-align:right; padding:8px; border-bottom:1px solid var(--line) }
+  th:first-child,td:first-child { text-align:left }
+  .network { margin:24px 0; display:flex; align-items:baseline; flex-wrap:wrap; gap:6px 24px }
+  .network span { color:var(--sub); font-size:13px }
+  .network b { color:var(--ink) }
+  footer { padding:16px 0; border-top:1px solid var(--line) }
+  @media(max-width:1099px) {
+    .stream summary { gap:12px; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) 100px 82px 94px 16px }
+    .bar { gap:6px }
+    .name { gap:9px }
+  }
+  @media(max-width:899px) {
+    body { display:block }
+    aside { padding:6px 20px; border:0; border-bottom:1px solid var(--line) }
+    .brand { padding:0; font-size:17px }
+    #menu { display:flex; gap:8px; align-items:center; min-height:44px; padding:0 4px }
+    #destinations { display:none; margin:6px 0 }
+    aside:has([aria-expanded=true]) #destinations { display:block }
+    .nav-item:last-child { margin-top:3px }
+  }
+  @media(max-width:760px) {
+    main { padding:16px }
+    header { margin-bottom:16px }
+    .live-head { padding:12px 16px; gap:4px }
+    .stream summary { padding:12px 16px; grid-template-columns:1fr auto 16px; gap:4px 10px }
+    .stream .name { grid-column:1/3 }
+    .name svg,.name small,.viewer small,.method small { display:none }
+    .viewer { grid-area:2 / 1; color:var(--sub) }
+    .method { grid-area:2 / 2 / 3 / 4; text-align:right }
+    .speed { grid-area:3 / 2 / 4 / 4; color:var(--sub) }
+    .bar { grid-area:3 / 1; max-width:180px }
+    .arrow { grid-area:1 / 3 }
+    .extra { padding:2px 16px 16px }
+    .activity { margin-top:20px }
+    .range span { padding:4px 7px }
+    dl { grid-template-columns:repeat(2,minmax(0,1fr)); row-gap:20px; padding:16px 0 }
+    dl>div { padding:0 16px }
+    dl>div:nth-child(odd) { border-left:none }
+    dd { font-size:23px }
+    figure { padding:16px }
+    .day { margin:0 .38vw }
+    .day .minor { display:none }
+    .network { display:grid; gap:8px }
+  }
+  @media(pointer:coarse) { .switch button, .values summary { min-height:44px } }
+</style>
+<body>
+  <aside>
+    <div class="line">
+      <div class="brand">
+        <img src="../src/ui/octistat.svg" width="34" height="34" alt="">Octistat
+      </div>
+      <button id="menu" aria-expanded="false" aria-controls="destinations"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg>Menu</button>
+    </div>
+    <ul id="destinations" aria-label="Navigation design">
+      <li class="nav-item current" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Overview</li>
+      <li class="nav-item"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1M16 5a3 3 0 0 1 0 6m2 4q4 0 4 5"/></svg>Users</li>
+      <li class="nav-item"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4v16M8 6v14M12 4v16M16 5l5 15"/></svg>Libraries</li>
+      <li class="nav-item"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Network</li>
+      <li class="nav-item"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4v6h6M4 9a9 9 0 1 1 0 7M12 7v5l3 2"/></svg>History</li>
+      <li class="nav-item"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h1m-1 11h1"/></svg>Imports &amp; servers</li>
+    </ul>
+  </aside>
+  <main>
+    <header class="line"><h1>Overview</h1><span class="status">Demo data</span></header>
+    <section class="panel" aria-labelledby="now">
+      <div class="line live-head"><h2 id="now">Now playing</h2><span class="live">3 streams · 62.3 Mbps</span></div>
+      <details class="stream">
+        <summary>
+          <span class="name"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5m10 0h5M2 15h5m10 0h5"/></svg><span>Dune: Part Two<small>2024 · 4K HDR</small></span></span>
+          <span class="viewer">Jacob<small>Apple TV 4K</small></span>
+          <span class="method">Direct play<small>HEVC 10-bit</small></span>
+          <span class="speed">48.5 Mbps</span>
+          <span class="bar"><progress aria-label="Dune playback" value="41" max="100"></progress>41%</span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <p class="extra">Playing · 1h 08m of 2h 46m · Swiftfin on Apple TV 4K (Theater) · Ferrofin · 4K HDR · HEVC 10-bit · TrueHD 7.1</p>
+      </details>
+      <details class="stream">
+        <summary>
+          <span class="name"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8"/></svg><span>Severance<small>S02E04 · Woe’s Hollow</small></span></span>
+          <span class="viewer">Sophia<small>MacBook Pro M3</small></span>
+          <span class="method">Transcode<small>HEVC → H.264</small></span>
+          <span class="speed">12.4 Mbps</span>
+          <span class="bar"><progress aria-label="Severance playback" value="53" max="100"></progress>53%</span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <p class="extra">Playing · S02E04 · Woe’s Hollow · 27m of 52m · Ferrofin Web on MacBook Pro M3 · 1080p · HEVC → H.264 · EAC3 → AAC · 3.8× speed</p>
+      </details>
+      <details class="stream">
+        <summary>
+          <span class="name"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 17V6l12-3v12M9 10l12-3"/><ellipse cx="6" cy="18" rx="3" ry="2.5"/><ellipse cx="18" cy="16" rx="3" ry="2.5"/></svg><span>Giorgio by Moroder<small>Daft Punk</small></span></span>
+          <span class="viewer">Elena<small>Galaxy Tab S9 OLED</small></span>
+          <span class="method">Direct play<small>FLAC 24-bit</small></span>
+          <span class="speed">1.4 Mbps</span>
+          <span class="bar"><progress aria-label="Giorgio by Moroder playback" value="58" max="100"></progress>58%</span>
+          <svg class="arrow" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <p class="extra">Playing · Daft Punk · Random Access Memories · 5m of 9m · Finamp on Galaxy Tab S9 OLED · Ferrofin · FLAC 24-bit</p>
+      </details>
+    </section>
+    <section aria-labelledby="activity">
+      <div class="line activity">
+        <h2 id="activity">Activity</h2>
+        <div class="range" aria-label="Fixed 30-day example"><span>7d</span><span class="selected">30d</span><span>90d</span><span>365d</span><span>All</span></div>
+      </div>
+      <div class="panel">
+        <dl aria-label="Last 30 days compared with the previous 30 days">
+          <div><dt>Watch time</dt><dd>118.7 <span>h</span></dd><small>−38.1% vs prior 30d</small></div>
+          <div><dt>Sessions</dt><dd>197</dd><small>−29.9% vs prior 30d</small></div>
+          <div><dt>Viewers</dt><dd>6</dd><small>−14.3% vs prior 30d</small></div>
+          <div><dt>Direct play</dt><dd>79.7<span>%</span></dd><small>23 transcodes</small></div>
+        </dl>
+        <figure aria-labelledby="daily">
+          <figcaption class="line">
+            <div><b id="daily">Daily watch time</b><p class="sub">Nov 30 – Dec 29, 2026 · UTC</p></div>
+            <div class="switch" role="group" aria-label="Daily measure">
+              <button id="hours" aria-pressed="true">Hours</button>
+              <button id="sessions" aria-pressed="false">Sessions</button>
+            </div>
+          </figcaption>
+          <div class="key" id="key"><span style="--color:var(--tv)">TV</span><span style="--color:var(--film)">Movies</span><span style="--color:var(--audio)">Audio</span></div>
+          <div id="plot" class="plot" role="img" aria-describedby="values"></div>
+          <details class="values">
+            <summary id="values">Daily values</summary>
+            <div class="scroll"><table aria-label="Daily activity by UTC date">
+              <thead><tr><th>Date</th><th>TV</th><th>Movies</th><th>Audio</th><th>Total time</th><th>Sessions</th></tr></thead>
+              <tbody id="rows"></tbody>
+            </table></div>
+          </details>
+        </figure>
+      </div>
+    </section>
+    <section class="network"><h2>Network load</h2><span>Peak streams &nbsp;<b>3</b></span><span>Peak bandwidth &nbsp;<b>105.2 Mbps</b></span></section>
+    <footer>Octistat design study · Navigation and date range are fixed. Expand a stream or switch the chart to explore the demo.</footer>
+  </main>
+  <script>
+  // Octistat demo snapshot, Nov 30 – Dec 29. TV, movie and audio seconds, then sessions.
+  const days = [
+    [5832,9780,978,8], [7563,0,0,3], [2760,0,0,1], [0,20364,0,2], [0,5985,1242,6],
+    [5086,12775,1301,9], [2290,0,3560,16], [0,15734,1114,7], [6084,6960,0,3], [0,15915,0,2],
+    [4912,9389,2492,13], [5397,0,1230,7], [9391,0,1273,9], [17028,15061,0,7], [3833,10692,0,3],
+    [1960,16605,0,3], [6797,0,2275,12], [2736,9953,0,4], [2760,10243,0,2], [16309,6344,0,7],
+    [10072,18348,2683,16], [4408,6475,0,3], [9419,0,0,4], [11807,0,0,5], [7125,14028,0,5],
+    [7557,0,1095,8], [15162,0,1272,10], [3762,12846,1271,9], [0,0,1084,4], [0,0,1068,4]
+  ];
+  const byId = id => document.getElementById(id);
+  const dayName = i => i ? 'Dec ' + i : 'Nov 30';
+  const duration = secs => [Math.floor(secs/3600),Math.floor(secs/60)%60,secs%60]
+    .map(n=>String(n).padStart(2,'0')).join(':');
+  days.forEach(([tv,film,audio,count],i)=>{
+    const row = byId('rows').insertRow();
+    [dayName(i), ...[tv,film,audio,tv+film+audio].map(duration), count]
+      .forEach(value => { row.insertCell().textContent = value; });
+  });
+  function draw(hours) {
+    byId('hours').setAttribute('aria-pressed',String(hours));
+    byId('sessions').setAttribute('aria-pressed',String(!hours));
+    byId('daily').textContent = hours ? 'Daily watch time' : 'Daily sessions';
+    byId('key').style.visibility = hours ? 'visible' : 'hidden';
+    const plot = byId('plot');
+    plot.replaceChildren();
+    plot.setAttribute('aria-label', hours ? 'Watch time by day. Highest on Dec 13 at 8 hours 54 minutes.' :
+      'Sessions by day. Highest on Dec 6 and Dec 20 at 16 each.');
+    const top = hours ? 9 : 18;
+    for (let n=0;n<=3;n++) {
+      const line = document.createElement('div');
+      line.className='gridline';
+      line.style.bottom=n*100/3+'%';
+      line.appendChild(document.createElement('span')).textContent=n*top/3+(hours?' h':'');
+      plot.append(line);
+    }
+    const series = document.createElement('div');
+    series.className='series';
+    days.forEach(([tv,film,audio,count],i)=>{
+      const day = document.createElement('div');
+      day.className='day';
+      const parts = hours ? [[tv/3600,'tv'],[film/3600,'film'],[audio/3600,'audio']] : [[count,'accent']];
+      for (const [value,color] of parts) {
+        if (!value) continue;
+        const bar = document.createElement('i');
+        bar.style.setProperty('--color','var(--'+color+')');
+        bar.style.height=value*100/top+'%';
+        day.append(bar);
+      }
+      if ([1,5,10,15,20,25,29].includes(i)) {
+        const tick = document.createElement('span');
+        if ([5,15,25].includes(i)) tick.className='minor';
+        tick.textContent=dayName(i);
+        day.append(tick);
+      }
+      series.append(day);
+    });
+    plot.append(series);
+  }
+  byId('menu').onclick = e => e.currentTarget.setAttribute('aria-expanded', String(e.currentTarget.getAttribute('aria-expanded')!=='true'));
+  byId('hours').onclick = () => draw(true);
+  byId('sessions').onclick = () => draw(false);
+  draw(true);
+  </script>
+</body>
+</html>

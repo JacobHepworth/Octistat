@@ -1,0 +1,178 @@
+use maud::{DOCTYPE, Markup, PreEscaped, html};
+
+use crate::models::MediaServer;
+use crate::ui::layout::{DASHBOARD_CSS, OCTOPUS_FAVICON_URI, render_octopus_icon};
+
+pub fn render_setup_page(error_msg: Option<&str>) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { "Initial Setup — Octistat" }
+                link rel="icon" type="image/svg+xml" href=(OCTOPUS_FAVICON_URI.as_str());
+                style { (PreEscaped(DASHBOARD_CSS)) }
+            }
+            body class="auth" {
+                div class="panel" {
+                    div class="panel-head" {
+                        h1 class="line" { (render_octopus_icon(38)) "Set up Octistat" }
+                    }
+                    div class="panel-body" style="padding:22px; display:flex; flex-direction:column; gap:16px;" {
+                        p style="color:var(--text-muted); font-size:13px;" {
+                            "Use a Jellyfin or Ferrofin administrator account to connect the server, sync users and enable sign-in."
+                        }
+
+                        @if let Some(err) = error_msg {
+                            div role="alert" style="padding:10px 12px; border-radius:7px; background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:#fda4af; font-size:12.5px;" {
+                                (err)
+                            }
+                        }
+
+                        // Primary Option: Sign in directly with Ferrofin / Jellyfin Admin Account
+                        form method="post" action="/setup/media-server" style="display:flex; flex-direction:column; gap:12px;" {
+                            div class="field" {
+                                label for="auth_pages-1" { "Server URL" }
+                                input id="auth_pages-1" type="url" name="server_url" placeholder="http://192.168.1.101:8096" required autofocus;
+                            }
+                            div class="grid-2" style="gap:10px;" {
+                                div class="field" {
+                                    label for="auth_pages-2" { "Server Display Name" }
+                                    input id="auth_pages-2" type="text" name="server_name" value="Ferrofin";
+                                }
+                                div class="field" {
+                                    label for="auth_pages-3" { "Engine Type" }
+                                    select id="auth_pages-3" name="kind" {
+                                        option value="auto" { "Auto-Detect (Ferrofin / Jellyfin)" }
+                                        option value="ferrofin" { "Ferrofin" }
+                                        option value="jellyfin" { "Jellyfin" }
+                                    }
+                                }
+                            }
+                            div class="grid-2" style="gap:10px;" {
+                                div class="field" {
+                                    label for="auth_pages-4" { "Administrator username" }
+                                    input id="auth_pages-4" type="text" name="username" placeholder="Administrator username" required autocomplete="username";
+                                }
+                                div class="field" {
+                                    label for="auth_pages-5" { "Password" }
+                                    input id="auth_pages-5" type="password" name="password" placeholder="••••••••••••" required autocomplete="current-password";
+                                }
+                            }
+                            div class="field" {
+                                label for="auth_pages-6" { "Server API key (optional)" }
+                                input id="auth_pages-6" type="password" name="api_key" placeholder="Optional X-Emby-Token from dashboard";
+                                small { "Leave blank to let Octistat reuse or create a server key. If unavailable, it will use your sign-in token." }
+                            }
+                            button type="submit" class="btn btn-primary" style="margin-top:4px; padding:10px; font-size:13px;" {
+                                "Connect server"
+                            }
+                        }
+
+                        // Fallback Option: Standalone Local Admin (for offline archive usage before adding a server)
+                        details style="border-top:1px solid var(--border); padding-top:12px;" {
+                            summary class="mono" style="cursor:pointer; font-size:12px; color:var(--text-dim);" {
+                                "Set up a local administrator instead"
+                            }
+                            form method="post" action="/setup" style="display:flex; flex-direction:column; gap:11px; margin-top:12px;" {
+                                div class="field" {
+                                    label for="auth_pages-7" { "Local Admin Username" }
+                                    input id="auth_pages-7" type="text" name="username" placeholder="admin" required;
+                                }
+                                div class="grid-2" style="gap:10px;" {
+                                    div class="field" {
+                                        label for="auth_pages-8" { "Password (min 6 chars)" }
+                                        input id="auth_pages-8" type="password" name="password" required minlength="6";
+                                    }
+                                    div class="field" {
+                                        label for="auth_pages-9" { "Confirm Password" }
+                                        input id="auth_pages-9" type="password" name="confirm_password" required minlength="6";
+                                    }
+                                }
+                                button type="submit" class="btn" {
+                                    "Create Standalone Local Admin"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn render_login_page(
+    error_msg: Option<&str>,
+    servers: &[MediaServer],
+    allow_viewer_login: bool,
+) -> Markup {
+    let sso_names: Vec<String> = servers
+        .iter()
+        .map(|s| s.detected_product.clone().unwrap_or_else(|| s.name.clone()))
+        .collect();
+
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { "Sign In — Octistat" }
+                link rel="icon" type="image/svg+xml" href=(OCTOPUS_FAVICON_URI.as_str());
+                style { (PreEscaped(DASHBOARD_CSS)) }
+            }
+            body class="auth" {
+                div class="panel" {
+                    div class="panel-head" {
+                        h1 class="line" { (render_octopus_icon(38)) "Sign in to Octistat" }
+                    }
+                    div class="panel-body" style="padding:20px; display:flex; flex-direction:column; gap:14px;" {
+                        @if !servers.is_empty() {
+                            p style="font-size:12.5px; color:var(--text-muted);" {
+                                "Sign in using your "
+                                strong style="color:#f8fafc;" { (sso_names.join(" / ")) }
+                                " account credentials."
+                                @if allow_viewer_login {
+                                    " Viewers open their own timeline."
+                                } @else {
+                                    " (Administrator accounts only.)"
+                                }
+                            }
+                        }
+
+                        @if let Some(err) = error_msg {
+                            div role="alert" style="padding:9px 12px; border-radius:7px; background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:#fda4af; font-size:12px;" {
+                                (err)
+                            }
+                        }
+
+                        form method="post" action="/login" style="display:flex; flex-direction:column; gap:12px;" {
+                            div class="field" {
+                                label for="auth_pages-10" {
+                                    @if !servers.is_empty() {
+                                        "Ferrofin / Jellyfin Username"
+                                    } @else {
+                                        "Username"
+                                    }
+                                }
+                                input id="auth_pages-10" type="text" name="username" required autofocus autocomplete="username";
+                            }
+                            div class="field" {
+                                label for="auth_pages-11" { "Password" }
+                                input id="auth_pages-11" type="password" name="password" required autocomplete="current-password";
+                            }
+                            button type="submit" class="btn btn-primary" style="margin-top:4px; padding:9px;" {
+                                @if !servers.is_empty() {
+                                    "Sign In with Ferrofin / Jellyfin"
+                                } @else {
+                                    "Sign In"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -21,7 +21,7 @@ pub struct Share {
     pub percent: f64,
 }
 
-// Accept Jellyfin genre objects, JSON arrays, and delimited backup fields.
+// Accept Jellyfin and Plex genre objects, JSON arrays, and delimited backup fields.
 pub(crate) fn tags(value: &Value) -> Option<String> {
     let mut tags = BTreeMap::new();
     let mut add = |s: &str| {
@@ -43,10 +43,11 @@ pub(crate) fn tags(value: &Value) -> Option<String> {
     match value {
         Value::Array(list) => {
             for v in list {
-                if let Some(s) = v
-                    .as_str()
-                    .or_else(|| v.get("Name").or_else(|| v.get("name"))?.as_str())
-                {
+                if let Some(s) = v.as_str().or_else(|| {
+                    ["Name", "name", "tag"]
+                        .iter()
+                        .find_map(|k| v.get(k)?.as_str())
+                }) {
                     add(s)
                 }
             }
@@ -134,7 +135,8 @@ mod tests {
     #[test]
     fn normalizes_metadata() {
         assert_eq!(
-            tags(&serde_json::json!(["Drama"," drama ",{"Name":"Comedy"}])).unwrap(),
+            tags(&serde_json::json!(["Drama"," drama ",{"Name":"Comedy"},{"tag":"Drama"}]))
+                .unwrap(),
             r#"["Comedy","Drama"]"#
         );
         assert_eq!(

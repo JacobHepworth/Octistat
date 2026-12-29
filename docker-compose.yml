@@ -19,6 +19,8 @@ services:
       - FERROFIN_API_KEY
       - JELLYFIN_URL
       - JELLYFIN_API_KEY
+      - PLEX_URL
+      - PLEX_TOKEN
       - RUST_LOG=octistat=info,tower_http=info
     volumes:
       - octistat_data:/data

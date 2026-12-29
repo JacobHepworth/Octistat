@@ -6,7 +6,12 @@ use serde::{Deserialize, Serialize};
 pub enum ServerKind {
     Jellyfin,
     Ferrofin,
+    Plex,
     Auto,
+}
+
+pub fn is_plex_product(product: &str) -> bool {
+    product.to_ascii_lowercase().contains("plex")
 }
 
 impl ServerKind {
@@ -14,6 +19,7 @@ impl ServerKind {
         match self {
             Self::Jellyfin => "jellyfin",
             Self::Ferrofin => "ferrofin",
+            Self::Plex => "plex",
             Self::Auto => "auto",
         }
     }
@@ -22,6 +28,7 @@ impl ServerKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "ferrofin" => Self::Ferrofin,
             "jellyfin" => Self::Jellyfin,
+            "plex" => Self::Plex,
             _ => Self::Auto,
         }
     }
@@ -30,6 +37,7 @@ impl ServerKind {
         match self {
             Self::Jellyfin => "Jellyfin",
             Self::Ferrofin => "Ferrofin",
+            Self::Plex => "Plex",
             Self::Auto => "Auto-Detect",
         }
     }
@@ -72,6 +80,18 @@ impl MediaServer {
             last_error: None,
             last_error_at: None,
             consecutive_failures: 0,
+        }
+    }
+
+    /// Plex accounts live on plex.tv, so these servers cannot verify an Octistat sign-in.
+    pub fn is_plex(&self) -> bool {
+        match self.kind {
+            ServerKind::Plex => true,
+            ServerKind::Auto => self
+                .detected_product
+                .as_deref()
+                .is_some_and(is_plex_product),
+            _ => false,
         }
     }
 
@@ -197,7 +217,7 @@ pub struct TrackedUser {
     pub username: String,
     pub friendly_name: Option<String>,
     pub email: Option<String>,
-    pub origin: String, // "jellyfin", "ferrofin", "jellystat", "tautulli_plex", "local", "demo"
+    pub origin: String, // "jellyfin", "ferrofin", "plex", "jellystat", "tautulli_plex", "local", "demo"
     pub is_current_server_user: bool,
     pub is_admin: bool,
     pub is_active: bool,
@@ -222,7 +242,8 @@ impl TrackedUser {
             "ferrofin" => "Ferrofin",
             "jellyfin" => "Jellyfin",
             "jellystat" => "Jellystat",
-            "tautulli_plex" | "plex" | "tautulli" => "Tautulli / Plex",
+            "plex" => "Plex",
+            "tautulli_plex" | "tautulli" => "Tautulli / Plex",
             "demo" => "Demo",
             _ => "Local",
         }
@@ -367,7 +388,7 @@ pub struct PlaybackSession {
     pub resolution: Option<String>,
     pub container: Option<String>,
     pub bitrate_kbps: Option<i64>,
-    pub source: String, // "live_jellyfin", "live_ferrofin", "jellystat_json", "jellystat_jsonl", "jellystat_bac", "tautulli_db", "tautulli_csv", "tautulli_json", "playback_reporting", "demo"
+    pub source: String, // "live_jellyfin", "live_ferrofin", "live_plex", "jellystat_json", "jellystat_jsonl", "jellystat_bac", "tautulli_db", "tautulli_csv", "tautulli_json", "playback_reporting", "demo"
     pub is_demo: bool,
 }
 
@@ -375,6 +396,7 @@ impl PlaybackSession {
     pub fn source_badge(&self) -> &'static str {
         match self.source.as_str() {
             "live_ferrofin" => "Ferrofin",
+            "live_plex" => "Plex",
             "live_jellyfin" | "live" => "Jellyfin",
             s if s.starts_with("jellystat") => "Jellystat",
             s if s.starts_with("tautulli") => "Plex / Tautulli",

@@ -94,6 +94,7 @@ pub fn render_history_page(
                                     option value="all" selected[cur_src == "all"] { "All Sources" }
                                     option value="live_ferrofin" selected[cur_src == "live_ferrofin"] { "Ferrofin Live" }
                                     option value="live_jellyfin" selected[cur_src == "live_jellyfin"] { "Jellyfin Live" }
+                                    option value="live_plex" selected[cur_src == "live_plex"] { "Plex Live" }
                                     option value="jellystat" selected[cur_src == "jellystat"] { "Jellystat Import" }
                                     option value="tautulli" selected[cur_src == "tautulli"] { "Tautulli / Plex Import" }
                                 }

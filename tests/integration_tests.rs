@@ -1637,3 +1637,159 @@ async fn live_partial_and_overview_genre_pies_render() {
     assert!(live_html.contains("data-widget=\"live\""));
     assert!(live_html.contains("Now playing"));
 }
+
+fn plex_episode(offset_ms: i64, state: &str) -> Value {
+    json!({"MediaContainer": {"size": 1, "Metadata": [{
+        "type": "episode", "ratingKey": "501", "sessionKey": "12",
+        "grandparentRatingKey": "500", "librarySectionID": "2",
+        "grandparentTitle": "Some Show", "parentTitle": "Season 1", "title": "Pilot",
+        "parentIndex": 1, "index": 3, "year": 2024,
+        "duration": 3_600_000, "viewOffset": offset_ms,
+        "Media": [{"bitrate": 4200, "container": "mkv", "selected": true, "Part": [{
+            "decision": "transcode", "Stream": [
+                {"streamType": 1, "codec": "h264", "width": 1920, "height": 1080, "decision": "transcode"},
+                {"streamType": 2, "codec": "aac", "selected": true, "decision": "copy"}
+            ]
+        }]}],
+        "User": {"id": "1", "title": "Alice"},
+        "Player": {"address": "192.168.1.9", "product": "Plex for Roku", "title": "Den", "state": state},
+        "Session": {"id": "plexsession", "bandwidth": 5000, "location": "lan"},
+        "TranscodeSession": {
+            "videoDecision": "transcode", "audioDecision": "copy", "speed": 2.5,
+            "sourceVideoCodec": "hevc", "videoCodec": "h264",
+            "sourceAudioCodec": "aac", "audioCodec": "aac"
+        }
+    }]}})
+}
+
+#[tokio::test]
+async fn plex_auto_detection_records_live_streams_end_to_end() {
+    let (sessions, rx) = tokio::sync::watch::channel(plex_episode(12_000, "playing"));
+    // Every request that reaches the mock: path with query, and whether it carried the token.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, bool)>::new()));
+    let log = seen.clone();
+    let url = serve_mock(Router::new().fallback(move |req: Request| {
+        let uri = req.uri().to_string();
+        let authed = req
+            .headers()
+            .get("x-plex-token")
+            .is_some_and(|v| v == "plex-token");
+        log.lock().unwrap().push((uri, authed));
+        let path = req.uri().path().to_owned();
+        let live = rx.borrow().clone();
+        async move {
+            let body = match path.as_str() {
+                "/identity" => json!({"machineIdentifier": "machine", "version": "1.41"}),
+                _ if !authed => return (StatusCode::UNAUTHORIZED, Json(Value::Null)),
+                "/status/sessions" => return (StatusCode::OK, Json(live)),
+                "/status/sessions/terminate" => json!({}),
+                "/accounts" => json!({"Account": [
+                    {"id": 0, "name": ""}, {"id": 1, "name": "Alice"}, {"id": 77, "name": "Bob"}
+                ]}),
+                "/library/sections" => json!({"Directory": [
+                    {"key": "2", "type": "show", "title": "TV"}
+                ]}),
+                "/library/sections/2/all" => json!({"size": 0, "totalSize": 42}),
+                "/library/metadata/501" => json!({"Metadata": [
+                    {"ratingKey": "501", "grandparentRatingKey": "500"}
+                ]}),
+                "/library/metadata/500" => json!({"Metadata": [
+                    {"ratingKey": "500", "Genre": [{"tag": "Drama"}]}
+                ]}),
+                _ => return (StatusCode::NOT_FOUND, Json(Value::Null)),
+            };
+            (StatusCode::OK, Json(json!({"MediaContainer": body})))
+        }
+    }))
+    .await;
+
+    let db = Database::open_in_memory().unwrap();
+    let server = MediaServer::new("Plex".into(), &url, "plex-token".into(), ServerKind::Auto);
+    db.upsert_server(&server).unwrap();
+    let engine = TelemetryEngine::new(db.clone());
+
+    // The first poll runs before any metadata sync and must identify Plex by itself.
+    assert_eq!(engine.poll_server_sessions(&server).await.unwrap(), 1);
+    let server = db.list_servers().unwrap().remove(0);
+    assert!(server.is_plex());
+    assert!(server.last_error.is_none());
+
+    let stream = engine.active_streams().remove(0);
+    assert_eq!(stream.server_kind, "Plex");
+    assert_eq!(stream.username, "Alice");
+    assert_eq!(stream.series_name.as_deref(), Some("Some Show"));
+    assert_eq!(stream.episode_label.as_deref(), Some("S01E03"));
+    assert_eq!((stream.position_secs, stream.runtime_secs), (12, 3600));
+    assert_eq!(stream.play_method, PlayMethod::Transcode);
+    assert_eq!(stream.video_pipeline, "HEVC → H264");
+    assert_eq!(stream.audio_pipeline, "AAC (Direct)");
+    assert_eq!(stream.bitrate_mbps, 4.2);
+    assert_eq!(stream.transcode_speed, Some(2.5));
+    assert_eq!(stream.ip_address.as_deref(), Some("192.168.1.9"));
+
+    assert_eq!(engine.sync_server_metadata(&server).await.unwrap(), (2, 1));
+    let users = db.list_all_users().unwrap();
+    assert_eq!(users.len(), 2, "live and synced accounts share one ID");
+    assert!(users.iter().any(|u| u.username == "Alice" && u.is_admin));
+    db.with_conn(|conn| {
+        let genres: String = conn.query_row("SELECT genres FROM item_genres", [], |r| r.get(0))?;
+        assert_eq!(genres, r#"["Drama"]"#);
+        let count: i64 = conn.query_row("SELECT item_count FROM libraries", [], |r| r.get(0))?;
+        assert_eq!(count, 42);
+        Ok(())
+    })
+    .unwrap();
+
+    let app = build_router(AppState::new(db.clone(), engine.clone(), false));
+    let live = get_text(&app, "/partials/live").await;
+    assert!(live.contains("/api/v1/streams/stop"));
+    assert!(!live.contains("/api/v1/streams/message"));
+
+    sessions.send_replace(plex_episode(14_000, "paused"));
+    engine.poll_server_sessions(&server).await.unwrap();
+    assert!(engine.active_streams()[0].is_paused);
+
+    sessions.send_replace(json!({"MediaContainer": {"size": 0}}));
+    let form = format!("server_id={}&session_id=plexsession", server.id);
+    let stopped = submit(&app, "/api/v1/streams/stop", &form).await;
+    assert!(stopped.contains("Sent%20stream%20stop"), "{stopped}");
+    assert!(engine.active_streams().is_empty());
+    db.with_conn(|conn| {
+        let row: (String, i64) =
+            conn.query_row("SELECT source, COUNT(*) FROM playback_sessions", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        assert_eq!(row, ("live_plex".to_owned(), 1));
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        get_text(&app, "/history?source=live_plex")
+            .await
+            .contains("Pilot")
+    );
+
+    // Plex cannot verify sign-ins: no passwords are sent and local setup stays available.
+    assert!(!db.has_admin_account().unwrap());
+    db.create_initial_admin("admin", "StrongPass123!").unwrap();
+    let app = build_router(AppState::new(db.clone(), engine, true));
+    let location = submit(&app, "/login", "username=admin&password=StrongPass123!").await;
+    assert_eq!(location, "/");
+    let empty = Database::open_in_memory().unwrap();
+    let app = build_router(AppState::new(
+        empty.clone(),
+        TelemetryEngine::new(empty),
+        true,
+    ));
+    let form = format!("server_url={url}&username=alice&password=secret");
+    let location = submit(&app, "/setup/media-server", &form).await;
+    assert!(location.contains("local%20administrator"), "{location}");
+
+    let seen = seen.lock().unwrap();
+    assert!(!seen.iter().any(|(uri, _)| uri.contains("Authenticate")));
+    assert!(!seen.iter().any(|(uri, _)| uri.contains("plex-token")));
+    assert!(
+        seen.iter()
+            .any(|(uri, ok)| *ok && uri.contains("terminate?sessionId=plexsession&"))
+    );
+}

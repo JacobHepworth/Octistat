@@ -2,7 +2,7 @@
 name = "octistat"
 version = "0.1.1"
 edition = "2024"
-description = "Self-hosted playback analytics and monitoring for Jellyfin and Ferrofin"
+description = "Self-hosted playback analytics and monitoring for Jellyfin, Ferrofin, and Plex"
 repository = "https://github.com/JacobHepworth/Octistat"
 license = "MIT"
 

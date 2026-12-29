@@ -118,14 +118,18 @@ fn url_decode_simple(raw: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Servers whose accounts can sign in to Octistat. Plex cannot, so a Plex-only install still
+/// needs a local administrator from `/setup`.
+const COUNT_SIGN_IN_SERVERS: &str = "SELECT COUNT(*) FROM media_servers
+     WHERE NOT (kind = 'plex' OR (kind = 'auto' AND COALESCE(detected_product, '') LIKE '%plex%'))";
+
 impl Database {
     /// Returns true once either a local admin account OR a Jellyfin/Ferrofin server has been initialized via `/setup`.
     pub fn has_admin_account(&self) -> Result<bool> {
         self.with_conn(|conn| {
             let admins: i64 =
                 conn.query_row("SELECT COUNT(*) FROM admin_accounts", [], |r| r.get(0))?;
-            let servers: i64 =
-                conn.query_row("SELECT COUNT(*) FROM media_servers", [], |r| r.get(0))?;
+            let servers: i64 = conn.query_row(COUNT_SIGN_IN_SERVERS, [], |r| r.get(0))?;
             Ok(admins > 0 || servers > 0)
         })
     }
@@ -147,7 +151,7 @@ impl Database {
             let existing_admins: i64 =
                 tx.query_row("SELECT COUNT(*) FROM admin_accounts", [], |r| r.get(0))?;
             let existing_servers: i64 =
-                tx.query_row("SELECT COUNT(*) FROM media_servers", [], |r| r.get(0))?;
+                tx.query_row(COUNT_SIGN_IN_SERVERS, [], |r| r.get(0))?;
             if existing_admins > 0 || existing_servers > 0 {
                 bail!("Initial setup has already been completed");
             }

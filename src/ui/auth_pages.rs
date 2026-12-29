@@ -26,7 +26,7 @@ pub fn render_setup_page(
                     }
                     div class="panel-body" style="padding:22px; display:flex; flex-direction:column; gap:16px;" {
                         p style="color:var(--text-muted); font-size:13px;" {
-                            "Use a Jellyfin or Ferrofin administrator account to connect the server, sync users and enable sign-in."
+                            "Use a Jellyfin or Ferrofin administrator account to connect the server, sync users and enable sign-in. For Plex, set up a local administrator below, then add the server under Imports & servers."
                         }
 
                         @if let Some(err) = error_msg {
@@ -95,7 +95,7 @@ pub fn render_setup_page(
                         // Fallback Option: Standalone Local Admin (for offline archive usage before adding a server)
                         details style="border-top:1px solid var(--border); padding-top:12px;" {
                             summary class="mono" style="cursor:pointer; font-size:12px; color:var(--text-dim);" {
-                                "Set up a local administrator instead"
+                                "Set up a local administrator instead (Plex or offline archives)"
                             }
                             form method="post" action="/setup" style="display:flex; flex-direction:column; gap:11px; margin-top:12px;" {
                                 @if let Some(token) = setup_token {
@@ -133,6 +133,8 @@ pub fn render_login_page(
     servers: &[MediaServer],
     allow_viewer_login: bool,
 ) -> Markup {
+    // Plex servers cannot verify a username and password.
+    let server_sign_in = servers.iter().any(|s| !s.is_plex());
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -149,7 +151,7 @@ pub fn render_login_page(
                         h1 class="line" { (render_octopus_icon(38)) "Sign in to Octistat" }
                     }
                     div class="panel-body" style="padding:20px; display:flex; flex-direction:column; gap:14px;" {
-                        @if !servers.is_empty() {
+                        @if server_sign_in {
                             p style="font-size:12.5px; color:var(--text-muted);" {
                                 "Sign in with a connected media server account."
                                 @if allow_viewer_login {
@@ -169,7 +171,7 @@ pub fn render_login_page(
                         form method="post" action="/login" style="display:flex; flex-direction:column; gap:12px;" {
                             div class="field" {
                                 label for="auth_pages-10" {
-                                    @if !servers.is_empty() {
+                                    @if server_sign_in {
                                         "Ferrofin / Jellyfin Username"
                                     } @else {
                                         "Username"
@@ -182,7 +184,7 @@ pub fn render_login_page(
                                 input id="auth_pages-11" type="password" name="password" required autocomplete="current-password";
                             }
                             button type="submit" class="btn btn-primary" style="margin-top:4px; padding:9px;" {
-                                @if !servers.is_empty() {
+                                @if server_sign_in {
                                     "Sign In with Ferrofin / Jellyfin"
                                 } @else {
                                     "Sign In"

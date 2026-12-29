@@ -18,7 +18,7 @@ use octistat::{
 #[command(
     name = "octistat",
     version,
-    about = "Octistat — 100% Rust self-contained analytics, user timelines, and Jellystat/Tautulli migration dashboard for Jellyfin & Ferrofin"
+    about = "Octistat — 100% Rust self-contained analytics, user timelines, and Jellystat/Tautulli migration dashboard for Jellyfin, Ferrofin & Plex"
 )]
 struct Cli {
     /// Path to Octistat's self-managed SQLite WAL database file
@@ -142,7 +142,8 @@ fn bootstrap_server(db: &Database, lookup: impl Fn(&str) -> Option<String>) -> R
     let url = read("OCTISTAT_SERVER_URL")
         .map(|url| (url, ServerKind::Auto))
         .or_else(|| read("FERROFIN_URL").map(|url| (url, ServerKind::Ferrofin)))
-        .or_else(|| read("JELLYFIN_URL").map(|url| (url, ServerKind::Jellyfin)));
+        .or_else(|| read("JELLYFIN_URL").map(|url| (url, ServerKind::Jellyfin)))
+        .or_else(|| read("PLEX_URL").map(|url| (url, ServerKind::Plex)));
     let Some((url, kind)) = url else {
         return Ok(());
     };
@@ -150,7 +151,10 @@ fn bootstrap_server(db: &Database, lookup: impl Fn(&str) -> Option<String>) -> R
     let key = read("OCTISTAT_API_KEY").or_else(|| match kind {
         ServerKind::Ferrofin => read("FERROFIN_API_KEY"),
         ServerKind::Jellyfin => read("JELLYFIN_API_KEY"),
-        ServerKind::Auto => read("FERROFIN_API_KEY").or_else(|| read("JELLYFIN_API_KEY")),
+        ServerKind::Plex => read("PLEX_TOKEN"),
+        ServerKind::Auto => read("FERROFIN_API_KEY")
+            .or_else(|| read("JELLYFIN_API_KEY"))
+            .or_else(|| read("PLEX_TOKEN")),
     });
     let Some(key) = key else {
         warn!("Skipping server bootstrap because no matching API key was supplied");
@@ -208,18 +212,14 @@ async fn run_server(db: Database, bind: &str, seed_demo: bool, require_auth: boo
     }
 
     let setup_needed = require_auth && !db.has_admin_account()?;
-    let setup_token = if setup_needed {
-        let token = generate_setup_token();
-        info!("Fresh installation detected — initial administrator setup awaits at /setup");
-        info!("One-time setup token: {token}");
-        info!("Open /setup and enter this token. It is required until setup completes.");
-        Some(token.into())
-    } else {
-        None
-    };
 
     let mut state = AppState::new(db, engine.clone(), require_auth);
-    state.setup_token = setup_token;
+    // Setup can reopen later, once an auto-detected server turns out to be Plex or the last
+    // server with sign-in is deleted. Always hold a token so it can never reopen unprotected.
+    state.setup_token = require_auth.then(|| generate_setup_token().into());
+    if setup_needed {
+        state.announce_setup_token();
+    }
     state.trust_proxy = env_flag("OCTISTAT_TRUST_PROXY");
     state.cookie_secure =
         CookieSecureMode::from_env(std::env::var("OCTISTAT_SECURE_COOKIES").ok().as_deref());
@@ -316,5 +316,20 @@ mod tests {
         let other = db.server_by_url("http://localhost/media").unwrap().unwrap();
         assert_eq!(other.kind, ServerKind::Ferrofin);
         assert_eq!(other.poll_interval_secs, 2);
+    }
+
+    #[test]
+    fn plex_bootstrap_still_requires_a_local_administrator() {
+        let db = Database::open_in_memory().unwrap();
+        let url = ("PLEX_URL", "http://localhost:32400");
+        bootstrap(&db, &[url, ("JELLYFIN_API_KEY", "wrong")]);
+        assert!(db.list_servers().unwrap().is_empty());
+        bootstrap(&db, &[url, ("PLEX_TOKEN", "token")]);
+        let server = db.list_servers().unwrap().remove(0);
+        assert_eq!(server.kind, ServerKind::Plex);
+        assert_eq!(server.api_key, "token");
+        assert!(!db.has_admin_account().unwrap());
+        db.create_initial_admin("admin", "StrongPass123!").unwrap();
+        assert!(db.has_admin_account().unwrap());
     }
 }

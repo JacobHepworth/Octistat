@@ -291,7 +291,7 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
 
                                 @if tc.nodes.is_empty() {
                                     div class="empty-mini" style="padding:28px 16px;" {
-                                        "No current server users yet — sync your Ferrofin/Jellyfin server, add a current user above, or click '★ Make Current' on an imported card."
+                                        "No current server users yet — sync your media server, add a current user above, or click '★ Make Current' on an imported card."
                                     }
                                 } @else {
                                     div class="dnd-targets-grid" {
@@ -761,7 +761,8 @@ fn origin_short_label(origin: &str, is_current: bool) -> &'static str {
     match origin {
         "ferrofin" => "FERROFIN",
         "jellyfin" => "JELLYFIN",
-        "tautulli_plex" | "plex" | "tautulli" => "PLEX / TAUTULLI",
+        "plex" => "PLEX",
+        "tautulli_plex" | "tautulli" => "PLEX / TAUTULLI",
         "jellystat" => "JELLYSTAT",
         "demo" => "DEMO",
         _ if is_current => "CURRENT",

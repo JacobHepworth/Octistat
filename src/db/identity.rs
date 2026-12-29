@@ -307,7 +307,7 @@ impl Database {
                     && (u.is_current_server_user
                         || matches!(
                             u.origin.as_str(),
-                            "ferrofin" | "jellyfin" | "local" | "demo"
+                            "ferrofin" | "jellyfin" | "plex" | "local" | "demo"
                         ))
             })
             .collect();

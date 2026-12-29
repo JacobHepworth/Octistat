@@ -4,7 +4,7 @@
 
 **0.1.1**
 
-Octistat is a self-hosted playback dashboard for Jellyfin and Ferrofin. See who’s watching, what’s transcoding, and how viewing habits change over time. Bring in history from Jellystat, Tautulli, or Jellyfin Playback Reporting.
+Octistat is a self-hosted playback dashboard for Jellyfin, Ferrofin, and Plex. See who’s watching, what’s transcoding, and how viewing habits change over time. Bring in history from Jellystat, Tautulli, or Jellyfin Playback Reporting.
 
 The Rust server ships as one executable with embedded styles, JavaScript, icons, and charts. It stores playback data in SQLite. No separate database server, frontend build, or CDN is required.
 
@@ -30,7 +30,7 @@ cd Octistat
 docker compose up -d --build
 ```
 
-Open [initial setup](http://localhost:8097/setup). Copy the one-time setup token from `docker compose logs octistat`, then sign in with a media server administrator account or create a local administrator for offline archives. Use a server address reachable from the container. Inside the container, `localhost` points to Octistat itself.
+Open [initial setup](http://localhost:8097/setup). Copy the one-time setup token from `docker compose logs octistat`, then sign in with a Jellyfin or Ferrofin administrator account, or create a local administrator for Plex and offline archives. Use a server address reachable from the container. Inside the container, `localhost` points to Octistat itself.
 
 Compose builds the image locally, publishes port `8097` on `127.0.0.1` only, and stores `/data/octistat.db` in the `octistat_data` volume. Set `OCTISTAT_PORT` to change the host port. Use `docker compose logs -f octistat` to follow startup and `docker compose down` to stop the service. Keep the named volume when upgrading.
 
@@ -52,6 +52,21 @@ cargo run --locked -- --bind 127.0.0.1:8097 --db ":memory:" --seed-demo --no-aut
 ```
 
 Open [Overview](http://127.0.0.1:8097/). This command disables sign-in for the local demo and discards the data on exit. Never expose a no-auth instance to other users.
+
+## Connect Plex
+
+1. On the setup page, open **Set up a local administrator instead** and create an account. Plex accounts live on plex.tv, so they cannot sign in to Octistat. Skip this step if you already have an administrator.
+2. Find your server's `X-Plex-Token` with [Plex's instructions](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/). Use the server owner's token.
+3. Under **Imports & servers → Server connections**, enter the server URL, such as `http://192.168.1.10:32400`, and the token. Choose **Plex** or leave **Auto-Detect** selected.
+
+Octistat then records live Plex streams alongside your other servers, including progress, pauses, play method, codecs, bitrate, transcode speed, client, and address. It also syncs accounts, libraries, and genres.
+
+A few things work differently on Plex:
+
+- **Stop** uses Plex's own terminate command, which may require Plex Pass. Plex has no on-screen message command, so that control is hidden.
+- During a transcode, resolution and bitrate describe the stream being delivered. The original codec is still shown.
+- Live recording starts when you connect. To add earlier Plex history, [import a Tautulli backup](#import-history). Do not import Tautulli sessions from after you connected, because Octistat records those separately and they would count twice.
+- The token grants access to your server. Octistat stores it in its database, so treat snapshots as private.
 
 ## Explore the dashboard
 
@@ -108,12 +123,13 @@ To start recording before anyone opens the dashboard, pass one URL and API key p
 | Auto-detect | `OCTISTAT_SERVER_URL` | `OCTISTAT_API_KEY` |
 | Ferrofin | `FERROFIN_URL` | `FERROFIN_API_KEY` |
 | Jellyfin | `JELLYFIN_URL` | `JELLYFIN_API_KEY` |
+| Plex | `PLEX_URL` | `PLEX_TOKEN` |
 
 Use the server base URL, including any reverse proxy path. Set `OCTISTAT_SERVER_NAME` for a custom label and `OCTISTAT_POLL_INTERVAL` for a polling interval in seconds. The default is 5 seconds and the allowed range is 2–120.
 
-Each boot updates and enables the matching URL, so an environment key replaces any key saved in the dashboard. Remove the bootstrap settings after the first boot if you want later dashboard changes to persist. Sign in at `/login` with a media server administrator account. Keep API keys out of source control.
+Each boot updates and enables the matching URL, so an environment key replaces any key saved in the dashboard. Remove the bootstrap settings after the first boot if you want later dashboard changes to persist. Sign in at `/login` with a Jellyfin or Ferrofin administrator account. With only Plex connected, recording starts right away, and you create a local administrator at `/setup` with the token from the server logs. Keep API keys out of source control.
 
-For interactive setup, leaving the API key blank lets Octistat reuse or create a dedicated key. Servers without `/Auth/Keys` use the administrator's sign-in token. If that token expires, signing in again as a media server administrator refreshes the recording credentials.
+For interactive Jellyfin or Ferrofin setup, leaving the API key blank lets Octistat reuse or create a dedicated key. Servers without `/Auth/Keys` use the administrator's sign-in token. If that token expires, signing in again as a media server administrator refreshes the recording credentials.
 
 ### Checking capture
 
@@ -138,7 +154,7 @@ cargo test --locked
 docker compose config --quiet
 ```
 
-The server routes live in `src/web.rs`. Page templates and embedded assets are in `src/ui/`. Playback recording, data imports, and preference aggregation live in `src/sync.rs`, `src/importer.rs`, and `src/preferences.rs`. Integration tests use local mock servers and isolated databases.
+The server routes live in `src/web.rs`. Page templates and embedded assets are in `src/ui/`. Playback recording, data imports, and preference aggregation live in `src/sync.rs` (Plex support in `src/sync/plex.rs`), `src/importer.rs`, and `src/preferences.rs`. Integration tests use local mock servers and isolated databases.
 
 ## License
 

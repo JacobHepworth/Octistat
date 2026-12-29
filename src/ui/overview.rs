@@ -5,7 +5,7 @@ use crate::charts::{
     render_concurrency_bandwidth_chart, render_donut_chart, render_horizontal_bars,
     render_polar_clock_24h, render_sparkline, render_weekday_hour_heatmap,
 };
-use crate::models::{ActiveStream, MediaType, OverviewAnalytics, PlayMethod};
+use crate::models::{ActiveStream, MediaType, OverviewAnalytics, PlayMethod, is_plex_product};
 use crate::ui::layout::{fmt_bytes, fmt_int};
 
 fn stream(s: &ActiveStream) -> Markup {
@@ -60,11 +60,13 @@ fn stream(s: &ActiveStream) -> Markup {
                 " · Active " (fmt_duration_short(s.active_watch_secs)) " · Paused " (fmt_duration_short(s.paused_secs))
                 @if s.server_id != "demo_ferrofin" {
                     div class="stream-actions" {
-                        form method="post" action="/api/v1/streams/message" style="display:flex; gap:4px; flex:1;" {
-                            input type="hidden" name="server_id" value=(s.server_id);
-                            input type="hidden" name="session_id" value=(s.jellyfin_session_id);
-                            input type="text" name="text" aria-label="Message" placeholder="Message on screen" required style="padding:3px 7px; font-size:12px; flex:1;";
-                            button type="submit" class="btn btn-sm" { "Send" }
+                        @if !is_plex_product(&s.server_kind) {
+                            form method="post" action="/api/v1/streams/message" style="display:flex; gap:4px; flex:1;" {
+                                input type="hidden" name="server_id" value=(s.server_id);
+                                input type="hidden" name="session_id" value=(s.jellyfin_session_id);
+                                input type="text" name="text" aria-label="Message" placeholder="Message on screen" required style="padding:3px 7px; font-size:12px; flex:1;";
+                                button type="submit" class="btn btn-sm" { "Send" }
+                            }
                         }
                         form method="post" action="/api/v1/streams/stop" data-confirm=(format!("Stop {} for {}?", s.item_name,s.username)) {
                             input type="hidden" name="server_id" value=(s.server_id);
@@ -199,7 +201,7 @@ pub fn render_overview(
     if health.total_sessions == 0 && n == 0 {
         return html! {section class="panel panel-body" {
             h2 {"Start tracking playback"}
-            p {"Connect Jellyfin or Ferrofin, import your history, or explore Octistat with sample data."}
+            p {"Connect Jellyfin, Ferrofin or Plex, import your history, or explore Octistat with sample data."}
             div class="actions" {
                 a class="btn btn-primary" href="/import#connections" {"Connect a server"}
                 a class="btn" href="/import#upload" {"Import history"}

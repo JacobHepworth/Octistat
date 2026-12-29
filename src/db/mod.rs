@@ -447,7 +447,9 @@ impl Database {
     pub(crate) fn product_for_current_poll(&self, server: &MediaServer) -> Result<String> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT COALESCE(detected_product, ?5) FROM media_servers
+                // An explicit Plex setting wins over a product detected before it was chosen.
+                "SELECT CASE WHEN kind = 'plex' THEN 'Plex' ELSE COALESCE(detected_product, ?5) END
+                 FROM media_servers
                  WHERE id = ?1 AND url = ?2 AND api_key = ?3 AND enabled = ?4",
                 params![
                     server.id,

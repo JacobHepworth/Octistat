@@ -20,8 +20,10 @@ use tracing::{error, info, warn};
 use crate::db::{Database, LiveCheckpoint};
 use crate::models::{
     ActiveStream, LibraryRecord, MediaItemRecord, MediaServer, MediaType, NewPlaybackSession,
-    PlayMethod, ServerKind, TrackedUser, WebhookConfig,
+    PlayMethod, ServerKind, TrackedUser, WebhookConfig, is_plex_product,
 };
+
+mod plex;
 
 /// After 15 minutes of continuous server outage, finalize any lingering live streams
 /// so ghost "LIVE" badges do not remain stuck indefinitely.
@@ -127,6 +129,8 @@ struct ParsedSessionDto {
     position_ticks: Option<i64>,
     is_paused: bool,
     play_method: Option<String>,
+    /// Set when the server states kbps outright. Otherwise the unit is inferred.
+    bitrate_kbps: Option<i64>,
     item: ParsedNowPlayingDto,
     transcode: Option<ParsedTranscodeDto>,
 }
@@ -170,6 +174,12 @@ struct ParsedTranscodeDto {
     framerate: Option<f64>,
     is_video_direct: Option<bool>,
     is_audio_direct: Option<bool>,
+}
+
+struct GenreLookup {
+    id: String,
+    genres: Option<String>,
+    parent: Option<String>,
 }
 
 impl TelemetryEngine {
@@ -324,7 +334,7 @@ impl TelemetryEngine {
     }
 
     /// Spawns the panic-supervised, non-blocking background telemetry loop.
-    /// - Polls `/Sessions` concurrently per enabled server according to each server's `poll_interval_secs`.
+    /// - Polls `/Sessions` (or Plex `/status/sessions`) concurrently per enabled server according to each server's `poll_interval_secs`.
     /// - Runs periodic `/Users` + `/Library/VirtualFolders` metadata syncs in detached tasks so library
     ///   item scans never block or delay real-time session recording.
     /// - Automatically recovers from panics, transient server outages, and stale ghost sessions.
@@ -726,8 +736,24 @@ impl TelemetryEngine {
         })
     }
 
-    /// Probes `/System/Info` on an explicitly configured Jellyfin or Ferrofin server, detecting product & version.
+    /// Detects the product & version of a configured server.
     pub async fn probe_server(
+        &self,
+        server: &MediaServer,
+    ) -> Result<(String, String, Option<String>)> {
+        if server.kind == ServerKind::Plex {
+            return self.probe_plex(&server.url).await;
+        }
+        match self.probe_media_browser(server).await {
+            Err(err) if server.kind == ServerKind::Auto => {
+                self.probe_plex(&server.url).await.map_err(|_| err)
+            }
+            result => result,
+        }
+    }
+
+    /// Probes `/System/Info` on a Jellyfin or Ferrofin server.
+    async fn probe_media_browser(
         &self,
         server: &MediaServer,
     ) -> Result<(String, String, Option<String>)> {
@@ -781,11 +807,20 @@ impl TelemetryEngine {
         Ok((product, version, info.id))
     }
 
-    /// Performs a full user + library metadata sync against a configured Jellyfin or Ferrofin server.
+    /// Performs a full user + library metadata sync against a configured media server.
     pub async fn sync_server_metadata(&self, server: &MediaServer) -> Result<(usize, usize)> {
         let (product, version, remote_server_id) = self.probe_server(server).await?;
         // Publish detection immediately, without waiting for library scans or resetting poll errors.
         self.db.update_server_product(server, &product, &version)?;
+        if is_plex_product(&product) {
+            let counts = self.sync_plex_metadata(server).await?;
+            self.finish_metadata_sync(server, true).await;
+            info!(
+                "Synced {} ({product}) — {} users, {} libraries",
+                server.name, counts.0, counts.1
+            );
+            return Ok(counts);
+        }
         let origin = if product.to_ascii_lowercase().contains("ferrofin") {
             "ferrofin"
         } else {
@@ -914,13 +949,7 @@ impl TelemetryEngine {
             }
         }
 
-        // Genre enrichment is optional. A failed metadata request must not stop recording.
-        if let Err(err) = self.sync_missing_genres(server).await {
-            tracing::debug!("Genre lookup skipped for {}: {err}", server.name);
-        }
-
-        // Run automatic exact-name matching if any imported Tautulli/Jellystat users match newly synced server users
-        let _ = self.db.auto_match_imported_users();
+        self.finish_metadata_sync(server, false).await;
 
         info!(
             "Synced {} ({}) — {} users, {} libraries",
@@ -929,8 +958,49 @@ impl TelemetryEngine {
         Ok((synced_users, synced_libs))
     }
 
+    async fn finish_metadata_sync(&self, server: &MediaServer, is_plex: bool) {
+        // Genre enrichment is optional. A failed metadata request must not stop recording.
+        if let Err(err) = self.sync_missing_genres(server, is_plex).await {
+            tracing::debug!("Genre lookup skipped for {}: {err}", server.name);
+        }
+
+        // Run automatic exact-name matching if any imported Tautulli/Jellystat users match newly synced server users
+        let _ = self.db.auto_match_imported_users();
+    }
+
+    async fn fetch_genres(
+        &self,
+        server: &MediaServer,
+        ids: &[String],
+    ) -> Result<Option<Vec<GenreLookup>>> {
+        let body = self
+            .http
+            .get(format!("{}/Items", server.url.trim_end_matches('/')))
+            .query(&[("Ids", ids.join(",")), ("Fields", "Genres".to_owned())])
+            .header("X-Emby-Token", server.api_key.trim())
+            .header("Authorization", Self::auth_header(&server.api_key))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        Ok(extract_json_array(&body, &["Items", "items"]).map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(GenreLookup {
+                        id: normalize_uuid_str(&val_str(item, &["Id", "id"])?),
+                        genres: item_genres(item),
+                        parent: val_str(item, &["SeriesId", "seriesId"])
+                            .map(|id| normalize_uuid_str(&id)),
+                    })
+                })
+                .collect()
+        }))
+    }
+
     // Backfill one small batch per metadata sync, outside the live polling loop.
-    async fn sync_missing_genres(&self, server: &MediaServer) -> Result<()> {
+    async fn sync_missing_genres(&self, server: &MediaServer, is_plex: bool) -> Result<()> {
         let now = Utc::now().timestamp();
         let ids = self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -954,34 +1024,24 @@ impl TelemetryEngine {
             if batch.is_empty() {
                 break;
             }
-            let body = self
-                .http
-                .get(format!("{}/Items", server.url.trim_end_matches('/')))
-                .query(&[("Ids", batch.join(",")), ("Fields", "Genres".to_owned())])
-                .header("X-Emby-Token", server.api_key.trim())
-                .header("Authorization", Self::auth_header(&server.api_key))
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await?;
-            let Some(items) = extract_json_array(&body, &["Items", "items"]) else {
-                return Ok(());
+            let items = if is_plex {
+                self.fetch_plex_genres(server, &batch).await?
+            } else {
+                let Some(items) = self.fetch_genres(server, &batch).await? else {
+                    return Ok(());
+                };
+                items
             };
             for item in items {
-                let Some(id) = val_str(item, &["Id", "id"]).map(|id| normalize_uuid_str(&id))
-                else {
-                    continue;
-                };
-                if !batch.contains(&id) {
+                if !batch.contains(&item.id) {
                     continue;
                 }
-                if let Some(tags) = item_genres(item) {
-                    found.insert(id, tags);
+                if let Some(tags) = item.genres {
+                    found.insert(item.id, tags);
                 } else if level == 0
-                    && let Some(parent) = val_str(item, &["SeriesId", "seriesId"])
+                    && let Some(parent) = item.parent
                 {
-                    parents.insert(id, normalize_uuid_str(&parent));
+                    parents.insert(item.id, parent);
                 }
             }
             batch = parents.values().cloned().collect();
@@ -1003,7 +1063,7 @@ impl TelemetryEngine {
         })
     }
 
-    /// Polls `/Sessions` on a Jellyfin or Ferrofin server, updates the durable live-session state machine,
+    /// Polls active sessions on a Jellyfin, Ferrofin or Plex server, updates the durable live-session state machine,
     /// continuously checkpoints & upserts in-progress watch records into SQLite, records concurrency samples,
     /// and finalizes completed watch sessions.
     pub async fn poll_server_sessions(&self, server: &MediaServer) -> Result<usize> {
@@ -1011,13 +1071,34 @@ impl TelemetryEngine {
         let mut tracker = self.tracker.lock().await;
         let product = self.db.product_for_current_poll(server)?;
         response
-            .and_then(|body| self.apply_sessions(server, &product, &body, &mut tracker))
+            .and_then(|parsed| self.apply_sessions(server, &product, parsed, &mut tracker))
             .inspect_err(|err| self.handle_poll_failure(server, err))
     }
 
-    async fn fetch_sessions(&self, server: &MediaServer) -> Result<Value> {
+    async fn fetch_sessions(&self, server: &MediaServer) -> Result<Vec<ParsedSessionDto>> {
+        if server.is_plex() {
+            return self.fetch_plex_sessions(server).await;
+        }
+        let result = self.fetch_media_browser_sessions(server).await;
+        // The first poll can run before metadata sync has identified an auto-detected server.
+        if result.is_err()
+            && server.kind == ServerKind::Auto
+            && server.detected_product.is_none()
+            && let Ok((product, version, _)) = self.probe_plex(&server.url).await
+        {
+            self.db.update_server_product(server, &product, &version)?;
+            return self.fetch_plex_sessions(server).await;
+        }
+        result
+    }
+
+    async fn fetch_media_browser_sessions(
+        &self,
+        server: &MediaServer,
+    ) -> Result<Vec<ParsedSessionDto>> {
         let base = server.url.trim_end_matches('/');
-        self.http
+        let body: Value = self
+            .http
             .get(format!("{base}/Sessions"))
             .header("X-Emby-Token", server.api_key.trim())
             .header("Authorization", Self::auth_header(&server.api_key))
@@ -1028,24 +1109,24 @@ impl TelemetryEngine {
             .with_context(|| format!("HTTP error from {base}/Sessions"))?
             .json()
             .await
-            .context("Failed to decode /Sessions JSON payload")
+            .context("Failed to decode /Sessions JSON payload")?;
+        let raw_sessions =
+            extract_json_array(&body, &["Items", "items", "Sessions", "sessions", "data"])
+                .context("Unexpected /Sessions JSON root shape (expected array or Items object)")?;
+        // Parse individually so one malformed entry never aborts the poll.
+        Ok(raw_sessions
+            .iter()
+            .filter_map(parse_playing_session_dto)
+            .collect())
     }
 
     fn apply_sessions(
         &self,
         server: &MediaServer,
         server_kind_label: &str,
-        raw_body: &Value,
+        active_parsed: Vec<ParsedSessionDto>,
         sessions: &mut SessionTracker,
     ) -> Result<usize> {
-        let raw_sessions = extract_json_array(
-            raw_body,
-            &["Items", "items", "Sessions", "sessions", "data"],
-        )
-        .ok_or_else(|| {
-            anyhow::anyhow!("Unexpected /Sessions JSON root shape (expected array or Items object)")
-        })?;
-
         let now = Utc::now();
         let SessionTracker {
             active: tracker,
@@ -1063,7 +1144,9 @@ impl TelemetryEngine {
                 server_kind_label.clone_into(&mut session.server_kind);
             }
         }
-        let user_origin = if server_kind_label.to_ascii_lowercase().contains("ferrofin")
+        let user_origin = if is_plex_product(server_kind_label) {
+            "plex"
+        } else if server_kind_label.to_ascii_lowercase().contains("ferrofin")
             || server.kind == ServerKind::Ferrofin
         {
             "ferrofin"
@@ -1071,15 +1154,8 @@ impl TelemetryEngine {
             "jellyfin"
         };
 
-        // Parse all active playing sessions individually so one malformed entry never aborts the poll
-        let mut active_parsed: Vec<ParsedSessionDto> = Vec::new();
-        let mut active_jf_session_ids: HashSet<String> = HashSet::new();
-        for entry in raw_sessions {
-            if let Some(parsed) = parse_playing_session_dto(entry) {
-                active_jf_session_ids.insert(parsed.id.clone());
-                active_parsed.push(parsed);
-            }
-        }
+        let active_jf_session_ids: HashSet<String> =
+            active_parsed.iter().map(|s| s.id.clone()).collect();
 
         let mut seen_keys = HashSet::new();
 
@@ -1127,8 +1203,8 @@ impl TelemetryEngine {
                 .and_then(|t| t.bitrate)
                 .or(item.bitrate)
                 .or(stream_bitrate)
-                .map(|b| if b > 100_000 { b / 1000 } else { b })
-                .filter(|b| *b > 0);
+                .map(|b| if b > 100_000 { b / 1000 } else { b });
+            let bitrate_kbps = sess.bitrate_kbps.or(bitrate_kbps).filter(|b| *b > 0);
             let media_type = item
                 .item_type
                 .as_deref()
@@ -1550,12 +1626,15 @@ impl TelemetryEngine {
         Ok(())
     }
 
-    /// Stops/terminates an active playback stream on Jellyfin or Ferrofin (`POST /Sessions/{id}/Playing/Stop`).
+    /// Stops/terminates an active playback stream (`POST /Sessions/{id}/Playing/Stop`, or Plex's terminate endpoint).
     pub async fn stop_active_stream(
         &self,
         server: &MediaServer,
         jellyfin_session_id: &str,
     ) -> Result<()> {
+        if server.is_plex() {
+            return self.stop_plex_stream(server, jellyfin_session_id).await;
+        }
         let base = server.url.trim_end_matches('/');
         let url = format!("{base}/Sessions/{jellyfin_session_id}/Playing/Stop");
         self.http
@@ -1577,6 +1656,9 @@ impl TelemetryEngine {
         header_text: &str,
         text: &str,
     ) -> Result<()> {
+        if server.is_plex() {
+            anyhow::bail!("Plex does not support on-screen messages");
+        }
         let base = server.url.trim_end_matches('/');
         let url = format!("{base}/Sessions/{jellyfin_session_id}/Message");
         self.http
@@ -1601,6 +1683,12 @@ impl TelemetryEngine {
         #[derive(Deserialize)]
         struct PrQueryResp {
             results: Option<Vec<Vec<serde_json::Value>>>,
+        }
+
+        if server.is_plex() {
+            anyhow::bail!(
+                "Plex has no Playback Reporting plugin. Import a Tautulli backup instead"
+            );
         }
 
         let base = server.url.trim_end_matches('/');
@@ -1769,7 +1857,9 @@ fn should_record_to_history(s: &TrackedLiveSession) -> bool {
 fn build_playback_record(s: &TrackedLiveSession) -> NewPlaybackSession {
     let pct = compute_completion_pct(s);
     let completed = pct >= 85.0;
-    let source = if s.server_kind.to_ascii_lowercase().contains("ferrofin") {
+    let source = if is_plex_product(&s.server_kind) {
+        "live_plex".to_string()
+    } else if s.server_kind.to_ascii_lowercase().contains("ferrofin") {
         "live_ferrofin".to_string()
     } else {
         "live_jellyfin".to_string()
@@ -2059,6 +2149,7 @@ fn parse_playing_session_dto(entry: &Value) -> Option<ParsedSessionDto> {
         position_ticks,
         is_paused,
         play_method,
+        bitrate_kbps: None,
         item,
         transcode,
     })

@@ -145,13 +145,13 @@ pub fn render_import_and_settings_page(
         // 2. Visual Multi-Column Drag-Line Account Merger (Match Tautulli / Plex & Jellystat accounts across imports!)
         (render_identity_patchbay(patchbay, "/import"))
 
-        // 3. Jellyfin & Ferrofin Server Connectors
+        // 3. Jellyfin, Ferrofin & Plex Server Connectors
         section class="panel" id="connections" {
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { "Server connections" }
                     div class="panel-sub" {
-                        "Connect one or more Jellyfin or Ferrofin instances for live session polling, user sync, and Ferrofin/Jellyfin account SSO sign-in"
+                        "Connect Jellyfin, Ferrofin or Plex servers for live session polling and user sync. Jellyfin and Ferrofin accounts can also sign in here"
                     }
                 }
                 div style="display:flex; gap:8px; align-items:center;" {
@@ -178,15 +178,16 @@ pub fn render_import_and_settings_page(
                         input id="import_page-3" type="url" name="url" placeholder="http://192.168.1.50:8096" required;
                     }
                     div class="field" {
-                        label for="import_page-4" { "API Key (X-Emby-Token)" }
-                        input id="import_page-4" type="password" name="api_key" placeholder="Media server API token" required;
+                        label for="import_page-4" { "API key or Plex token" }
+                        input id="import_page-4" type="password" name="api_key" placeholder="API key or X-Plex-Token" required;
                     }
                     div class="field" {
                         label for="import_page-5" { "Engine Type" }
                         select id="import_page-5" name="kind" {
-                            option value="auto" { "Auto-Detect (Ferrofin / Jellyfin)" }
+                            option value="auto" { "Auto-Detect" }
                             option value="ferrofin" { "Ferrofin (Rust)" }
                             option value="jellyfin" { "Jellyfin" }
+                            option value="plex" { "Plex" }
                         }
                     }
                     div class="field" {
@@ -262,10 +263,12 @@ pub fn render_import_and_settings_page(
                                                 input type="hidden" name="server_id" value=(srv.id);
                                                 button type="submit" class="btn btn-sm" { "Sync Now" }
                                             }
-                                            form method="post" action="/api/v1/servers/pull-playback-reporting" {
-                                                input type="hidden" name="server_id" value=(srv.id);
-                                                button type="submit" class="btn btn-sm" title="Import history directly from the server's Playback Reporting plugin" {
-                                                    "Pull Plugin History"
+                                            @if !srv.is_plex() {
+                                                form method="post" action="/api/v1/servers/pull-playback-reporting" {
+                                                    input type="hidden" name="server_id" value=(srv.id);
+                                                    button type="submit" class="btn btn-sm" title="Import history directly from the server's Playback Reporting plugin" {
+                                                        "Pull Plugin History"
+                                                    }
                                                 }
                                             }
                                             form method="post" action="/api/v1/servers/toggle" {

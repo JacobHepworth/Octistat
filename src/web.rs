@@ -51,6 +51,7 @@ pub struct AppState {
     pub engine: TelemetryEngine,
     pub require_auth: bool,
     pub setup_token: Option<Arc<str>>,
+    setup_token_logged: Arc<std::sync::Once>,
     pub login_guard: Arc<LoginGuard>,
     pub trust_proxy: bool,
     pub cookie_secure: CookieSecureMode,
@@ -63,9 +64,23 @@ impl AppState {
             engine,
             require_auth,
             setup_token: None,
+            setup_token_logged: Arc::new(std::sync::Once::new()),
             login_guard: Arc::new(LoginGuard::new()),
             trust_proxy: false,
             cookie_secure: CookieSecureMode::Auto,
+        }
+    }
+
+    /// Prints the setup token to the server logs, once per process.
+    pub fn announce_setup_token(&self) {
+        if let Some(token) = self.setup_token.as_deref() {
+            self.setup_token_logged.call_once(|| {
+                tracing::info!("Administrator setup awaits at /setup");
+                tracing::info!("One-time setup token: {token}");
+                tracing::info!(
+                    "Open /setup and enter this token. It is required until setup completes."
+                );
+            });
         }
     }
 }
@@ -257,6 +272,7 @@ async fn page_setup(
     if state.db.has_admin_account()? {
         return Ok(Redirect::to("/").into_response());
     }
+    state.announce_setup_token();
     let token_ok = state
         .setup_token
         .as_deref()
@@ -379,6 +395,15 @@ async fn action_setup_media_server(
         .into_response());
     }
 
+    // Identify Plex first so a password is never posted to a server that cannot check it.
+    if state.engine.probe_plex(&form.server_url).await.is_ok() {
+        return Ok(setup_redirect(
+            "/setup?error=Plex%20servers%20cannot%20verify%20sign-ins.%20Set%20up%20a%20local%20administrator%20below%2C%20then%20add%20Plex%20under%20Imports%20%26%20servers.",
+            form.setup_token.as_deref(),
+        )
+        .into_response());
+    }
+
     let auth_res = match state
         .engine
         .authenticate_by_name(&form.server_url, &form.username, &form.password)
@@ -476,7 +501,7 @@ async fn action_login(
     let allow_viewers = state.db.allow_viewer_login()?;
     let mut viewer_denied = false;
 
-    for srv in &servers {
+    for srv in servers.iter().filter(|s| !s.is_plex()) {
         if let Ok(auth_res) = state
             .engine
             .authenticate_by_name(&srv.url, &form.username, &form.password)

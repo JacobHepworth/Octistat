@@ -1,8 +1,8 @@
 use maud::{Markup, html};
 
 use crate::charts::{
-    fmt_duration_short, fmt_hours_decimal, render_calendar_heatmap, render_donut_chart,
-    render_horizontal_bars, render_polar_clock_24h, render_sparkline,
+    fmt_duration_short, fmt_hours_decimal, genre_breakdown, render_calendar_heatmap,
+    render_donut_chart, render_horizontal_bars, render_polar_clock_24h, render_sparkline,
     render_stacked_media_timeline, render_user_swimlane_timeline, render_weekday_hour_heatmap,
 };
 use crate::models::{
@@ -459,11 +459,28 @@ pub fn render_user_detail(
         }
 
         (crate::ui::layout::preferences(&detail.preferences))
+        section class="panel" {
+            div class="panel-head" {
+                h2 class="panel-title" { "Genre mix" }
+                span class="panel-sub" { "Watch time share by genre for this viewer." }
+            }
+            div class="panel-body" {
+                @if detail.preferences.genres.is_empty() {
+                    p class="sub" { "No genre tags for this viewer in this period." }
+                } @else {
+                    (render_donut_chart(
+                        &genre_breakdown(&detail.preferences.genres, 8),
+                        &format!("{:.0}%", 100.0 * detail.preferences.tagged_secs as f64 / detail.preferences.total_secs.max(1) as f64),
+                        "TAGGED"
+                    ))
+                }
+            }
+        }
         // User's Daily Stacked Media Volume + Stream Decisions Donut
         section class="grid-main-side" {
             div class="panel" {
                 div class="panel-head" {
-                    h2 class="panel-title" { "Daily activity" }
+                    h2 class="panel-title" { (if detail.activity_by_month {"Monthly activity"} else {"Daily activity"}) }
                     span class="panel-sub mono" { (detail.range.label().to_uppercase()) }
                 }
                 div class="panel-body" {

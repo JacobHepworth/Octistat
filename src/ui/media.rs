@@ -61,7 +61,7 @@ pub fn render_media_dossier_page(d: &MediaTitleDossier) -> Markup {
         section class="grid-main-side" {
             div class="panel" {
                 div class="panel-head" {
-                    h2 class="panel-title" { "Daily activity" }
+                    h2 class="panel-title" { (if d.activity_by_month {"Monthly activity"} else {"Daily activity"}) }
                     span class="panel-sub mono" { (d.range.label().to_uppercase()) }
                 }
                 div class="panel-body" {

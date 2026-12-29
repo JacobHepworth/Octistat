@@ -131,6 +131,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/demo/seed", post(action_seed_demo))
         .route("/api/v1/demo/purge", post(action_purge_demo))
         .route("/api/v1/events", get(api_sse_events))
+        .route("/partials/live", get(partial_live))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_gate_middleware,
@@ -598,6 +599,10 @@ async fn action_logout(State(state): State<AppState>, req_headers: HeaderMap) ->
 // Dashboard Page Handlers
 // ============================================================================
 
+async fn partial_live(State(state): State<AppState>) -> Html<String> {
+    Html(crate::ui::overview::render_live_panel(&state.engine.active_streams()).into_string())
+}
+
 async fn page_overview(
     State(state): State<AppState>,
     Query(q): Query<RangeQuery>,
@@ -818,7 +823,12 @@ async fn page_history(
         play_method: hq.play_method,
         source: hq.source,
         search: hq.q,
-        range: hq.range.as_deref().map(|r| TimeRange::from_param(Some(r))),
+        range: Some(
+            hq.range
+                .as_deref()
+                .map(|r| TimeRange::from_param(Some(r)))
+                .unwrap_or(TimeRange::All),
+        ),
         limit: hq.limit.unwrap_or(50).clamp(10, 250),
         offset: hq.offset.unwrap_or(0),
     };
@@ -826,15 +836,16 @@ async fn page_history(
     let users = state.db.list_canonical_users()?;
     let health = state.db.health()?;
     let servers = state.db.list_servers()?;
+    let range = filter.range.unwrap_or(TimeRange::All);
 
     let body = render_history_page(&sessions, total, &users, &filter);
     let markup = render_shell(
         &PageShell {
             title: "History",
             active_tab: NavTab::History,
-            range: TimeRange::All,
+            range,
             range_base_path: "/history",
-            show_range_picker: false,
+            show_range_picker: health.total_sessions > 0,
             health: &health,
             servers: Some(&servers),
             recorder_alive: state.engine.recorder_loop_alive(),

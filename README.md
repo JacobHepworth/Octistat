@@ -2,7 +2,7 @@
 
 # Octistat
 
-**0.1.0**
+**0.1.1**
 
 Octistat is a self-hosted playback dashboard for Jellyfin and Ferrofin. See who’s watching, what’s transcoding, and how viewing habits change over time. Bring in history from Jellystat, Tautulli, or Jellyfin Playback Reporting.
 
@@ -58,9 +58,11 @@ Open [Overview](http://127.0.0.1:8097/). This command disables sign-in for the l
 
 ### Viewing preferences
 
-On **Overview**, select **Customize** to choose from ten activity metrics, toggle stream details and sparklines, or hide and reorder twelve sections. **Show all** restores every field, **Compact** keeps the essentials, and **Reset to defaults** restores the original layout. Select **Save layout** to remember your choices in this browser across date ranges. People sharing a browser profile on the same site share this layout. Only layout settings are saved in browser storage.
+On **Overview**, select **Customize** to choose from ten activity metrics, toggle stream details and sparklines, or hide and reorder sections, including **Genre mix by viewer**. **Show all** restores every field, **Compact** keeps the essentials, and **Reset to defaults** restores the original layout. Select **Save layout** to remember your choices in this browser across date ranges. People sharing a browser profile on the same site share this layout. Only layout settings are saved in browser storage.
 
-Overview and individual timelines rank genres and media categories by watch time in the selected period. Each session contributes its full duration to one media category. Genres share that time equally. A 60-minute movie tagged Drama and Mystery contributes 30 minutes to each genre.
+**All** and **Last 12 Months** include the full selected history. When **All** covers more than 180 days, the activity chart groups watch time by month so earlier years stay visible. The Now playing panel refreshes as streams start, pause, or stop.
+
+Overview and individual timelines rank genres and media categories by watch time in the selected period. Each viewer timeline also shows a genre pie chart, and Overview can show one pie per viewer. Each session contributes its full duration to one media category. Genres share that time equally. A 60-minute movie tagged Drama and Mystery contributes 30 minutes to each genre.
 
 The denominator is **all watch time**. A coverage indicator shows how much has genre tags. Untagged sessions still contribute to media categories. Octistat reads tags supplied by playback and import metadata. During server metadata sync it also checks up to 50 watched items missing tags, including parent series when available. An archive without genre metadata may have only category statistics.
 

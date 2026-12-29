@@ -737,6 +737,9 @@ input[type=checkbox] { flex:none; width:16px; height:16px; accent-color:var(--ac
 #section-options .btn {font-size:18px}
 #section-options>div:first-child button:first-of-type,
 #section-options>div:last-child button:last-of-type {visibility:hidden}
+.genre-pies {display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px}
+.genre-pie {min-width:0}
+.genre-pie h3 {margin:0 0 10px;font-size:14px}
 @media(max-width:760px){
   .metrics>div {flex-basis:calc(50% - 1px);padding:12px}
   .metrics dd {font-size:20px;line-height:26px}

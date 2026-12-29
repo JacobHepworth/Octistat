@@ -647,6 +647,17 @@ pub struct OverviewAnalytics {
     pub top_series: Vec<TopTitleStat>,
     pub top_users: Vec<UserDirectoryRow>,
     pub recent_sessions: Vec<PlaybackSession>,
+    #[serde(default)]
+    pub activity_by_month: bool,
+    #[serde(default)]
+    pub user_genres: Vec<UserGenreMix>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserGenreMix {
+    pub user_id: String,
+    pub username: String,
+    pub preferences: crate::preferences::Preferences,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,6 +674,8 @@ pub struct UserDetailAnalytics {
     pub total_paused_secs: i64,
     pub unique_titles_watched: i64,
     pub daily_stacks: Vec<DailyMediaStack>,
+    #[serde(default)]
+    pub activity_by_month: bool,
     pub swimlane_days: Vec<UserSwimlaneDay>,
     pub weekday_hour_matrix: [[i64; 24]; 7],
     pub hourly_clock_secs: [i64; 24],
@@ -707,6 +720,8 @@ pub struct MediaTitleDossier {
     pub direct_play_pct: f64,
     pub est_data_gb: f64,
     pub daily_stacks: Vec<DailyMediaStack>,
+    #[serde(default)]
+    pub activity_by_month: bool,
     pub play_methods: Vec<BreakdownBucket>,
     pub resolutions: Vec<BreakdownBucket>,
     pub codecs: Vec<BreakdownBucket>,

@@ -1,7 +1,7 @@
 services:
   octistat:
     build: .
-    image: octistat:0.1.0
+    image: octistat:0.1.1
     container_name: octistat
     restart: unless-stopped
     ports:

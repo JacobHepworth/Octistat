@@ -469,4 +469,47 @@
 
     syncDomFromState();
   }
+
+  const live = document.querySelector('[data-widget="live"]');
+  if (live) {
+    let busy = false;
+    const refreshLive = async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const response = await fetch('/partials/live', {
+          credentials: 'same-origin',
+          headers: { Accept: 'text/html' }
+        });
+        if (!response.ok) return;
+        const html = await response.text();
+        const wrap = document.createElement('div');
+        wrap.innerHTML = html;
+        const next = wrap.querySelector('[data-widget="live"]');
+        const current = document.querySelector('#home-panels [data-widget="live"]')
+          || document.querySelector('[data-widget="live"]');
+        if (!next || !current) return;
+        const open = new Set([...current.querySelectorAll('details.stream[open]')].map(node => node.dataset.session));
+        current.replaceWith(next);
+        document.querySelectorAll('[data-widget="live"]').forEach(node => {
+          if (node !== next) node.remove();
+        });
+        next.querySelectorAll('details.stream').forEach(node => {
+          if (open.has(node.dataset.session)) node.open = true;
+        });
+        document.dispatchEvent(new Event('octistat:live'));
+      } catch {
+        // Keep the last rendered streams if a refresh fails.
+      } finally {
+        busy = false;
+      }
+    };
+    try {
+      const events = new EventSource('/api/v1/events');
+      events.onmessage = () => { refreshLive(); };
+    } catch {
+      // Polling below still updates the panel if EventSource is unavailable.
+    }
+    setInterval(refreshLive, 5000);
+  }
 })();

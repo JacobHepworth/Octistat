@@ -161,6 +161,7 @@ pub fn render_stacked_media_timeline(days: &[DailyMediaStack], height: u32) -> M
     let label_every = (n / 8).max(1);
 
     let mut play_line = String::new();
+    let monthly = days.iter().all(|day| day.date.day() == 1) && days.len() > 1;
 
     for (idx, d) in days.iter().enumerate() {
         let cx = pad_l + (idx as f64 + 0.5) * slot_w;
@@ -196,9 +197,14 @@ pub fn render_stacked_media_timeline(days: &[DailyMediaStack], height: u32) -> M
         }
 
         // Invisible full-height hover column with data-tip attribute
+        let stamp = if monthly {
+            d.date.format("%b %Y").to_string()
+        } else {
+            d.date.format("%a %b %d, %Y").to_string()
+        };
         let tip = xml_escape(&format!(
             "{} · Total {} ({} plays) | TV: {} · Movies: {} · Audio: {}",
-            d.date.format("%a %b %d, %Y"),
+            stamp,
             fmt_duration_short(d.total_secs()),
             d.play_count,
             fmt_duration_short(d.episode_secs),
@@ -212,7 +218,11 @@ pub fn render_stacked_media_timeline(days: &[DailyMediaStack], height: u32) -> M
         );
 
         if idx % label_every == 0 || idx == n - 1 {
-            let dlbl = d.date.format("%b %d");
+            let dlbl = if monthly {
+                d.date.format("%b %Y")
+            } else {
+                d.date.format("%b %d")
+            };
             let _ = write!(
                 svg,
                 r##"<text x="{cx:.1}" y="{:.1}" fill="#a7afb7" font-size="10" font-family="var(--font-mono)" text-anchor="middle">{dlbl}</text>"##,
@@ -231,6 +241,33 @@ pub fn render_stacked_media_timeline(days: &[DailyMediaStack], height: u32) -> M
 
     svg.push_str("</svg>");
     PreEscaped(svg)
+}
+
+pub fn genre_breakdown(shares: &[crate::preferences::Share], limit: usize) -> Vec<BreakdownBucket> {
+    const COLORS: &[&str] = &[
+        "#74d6bd", "#86a6df", "#e6bf83", "#c3b4d6", "#fc9999", "#7dd3fc", "#f0abfc", "#bef264",
+    ];
+    let mut rows: Vec<BreakdownBucket> = shares
+        .iter()
+        .take(limit)
+        .enumerate()
+        .map(|(idx, share)| BreakdownBucket {
+            label: share.label.clone(),
+            count: 0,
+            duration_secs: share.seconds.round() as i64,
+            color: COLORS[idx % COLORS.len()].to_string(),
+        })
+        .collect();
+    let other_secs: f64 = shares.iter().skip(limit).map(|share| share.seconds).sum();
+    if other_secs > 0.0 {
+        rows.push(BreakdownBucket {
+            label: "Other".to_string(),
+            count: 0,
+            duration_secs: other_secs.round() as i64,
+            color: "#94a3b8".to_string(),
+        });
+    }
+    rows
 }
 
 /// 3. Concurrent Streams & Bandwidth Telemetry Area Chart
@@ -502,6 +539,7 @@ pub fn render_donut_chart(
 ) -> Markup {
     let total_secs: i64 = buckets.iter().map(|b| b.duration_secs.max(b.count)).sum();
     let total_plays: i64 = buckets.iter().map(|b| b.count).sum();
+    let duration_total: i64 = buckets.iter().map(|b| b.duration_secs).sum();
 
     let size = 156.0f64;
     let cx = size / 2.0;
@@ -562,12 +600,19 @@ pub fn render_donut_chart(
             div class="donut-figure" { (PreEscaped(ring_svg)) }
             div class="donut-legend" {
                 @for b in buckets {
-                    @let pct = if total_plays > 0 { (b.count as f64 / total_plays as f64) * 100.0 } else { 0.0 };
+                    @let pct = if total_plays > 0 {
+                        (b.count as f64 / total_plays as f64) * 100.0
+                    } else if duration_total > 0 {
+                        (b.duration_secs as f64 / duration_total as f64) * 100.0
+                    } else {
+                        0.0
+                    };
                     div class="legend-row" {
                         span class="legend-swatch" style=(format!("background:{}", b.color)) {}
                         span class="legend-label" { (b.label) }
                         span class="legend-meta mono" {
-                            (b.count) " · " (fmt_duration_short(b.duration_secs))
+                            @if b.count > 0 { (b.count) " · " }
+                            (fmt_duration_short(b.duration_secs))
                         }
                         span class="legend-pct mono" { (format!("{pct:.0}%")) }
                     }

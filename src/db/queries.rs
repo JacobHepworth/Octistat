@@ -105,9 +105,8 @@ impl Database {
 
         let est_total_data_gb = estimate_data_gb(&sessions);
 
-        // Daily stacks across the selected range
-        let chart_days = range.days().unwrap_or(60).min(180);
-        let daily_stacks = build_daily_stacks(&sessions, anchor.date_naive(), chart_days);
+        // Daily stacks across the selected range. All Time covers the imported archive.
+        let (daily_stacks, activity_by_month) = build_activity_stacks(&sessions, anchor, range);
 
         // Sparklines (last 14 buckets from daily_stacks or last 14 days)
         let spark_days = build_daily_stacks(&sessions, anchor.date_naive(), 14);
@@ -195,6 +194,19 @@ impl Database {
         top_users.truncate(10);
 
         let preferences = self.preferences(&sessions)?;
+        let mut user_genres = Vec::new();
+        for user in top_users.iter().filter(|user| user.play_count > 0).take(8) {
+            let user_sessions: Vec<PlaybackSession> = sessions
+                .iter()
+                .filter(|session| session.user_id == user.user_id)
+                .cloned()
+                .collect();
+            user_genres.push(crate::models::UserGenreMix {
+                user_id: user.user_id.clone(),
+                username: user.username.clone(),
+                preferences: self.preferences(&user_sessions)?,
+            });
+        }
         let mut recent_sessions = sessions;
         recent_sessions.truncate(20);
 
@@ -232,6 +244,8 @@ impl Database {
             top_series,
             top_users,
             recent_sessions,
+            activity_by_month,
+            user_genres,
         })
     }
 
@@ -436,8 +450,7 @@ impl Database {
             .collect::<BTreeSet<_>>()
             .len() as i64;
 
-        let chart_days = range.days().unwrap_or(60).min(120);
-        let daily_stacks = build_daily_stacks(&sessions, anchor.date_naive(), chart_days);
+        let (daily_stacks, activity_by_month) = build_activity_stacks(&sessions, anchor, range);
 
         // Build per-user 24h Swimlane Gantt Timeline for configurable depth (14..60 days)
         let swimlane_days = build_user_swimlanes(
@@ -480,6 +493,7 @@ impl Database {
             total_paused_secs,
             unique_titles_watched,
             daily_stacks,
+            activity_by_month,
             swimlane_days,
             weekday_hour_matrix,
             hourly_clock_secs,
@@ -566,8 +580,7 @@ impl Database {
         let direct_play_pct = (dp_cnt as f64 / total_plays as f64) * 100.0;
         let est_data_gb = estimate_data_gb(&matched);
 
-        let chart_days = range.days().unwrap_or(60).min(120);
-        let daily_stacks = build_daily_stacks(&matched, anchor.date_naive(), chart_days);
+        let (daily_stacks, activity_by_month) = build_activity_stacks(&matched, anchor, range);
         let play_methods = build_play_method_breakdown(&matched);
         let resolutions = build_top_breakdown(&matched, 6, |s| {
             s.resolution.clone().unwrap_or_else(|| "1080p".to_string())
@@ -652,6 +665,7 @@ impl Database {
             direct_play_pct,
             est_data_gb,
             daily_stacks,
+            activity_by_month,
             play_methods,
             resolutions,
             codecs,
@@ -1214,6 +1228,87 @@ fn estimate_data_gb(sessions: &[PlaybackSession]) -> f64 {
         })
         .sum();
     total_bytes / 1_073_741_824.0
+}
+
+fn chart_span_days(range: TimeRange, sessions: &[PlaybackSession], anchor: DateTime<Utc>) -> i64 {
+    if let Some(days) = range.days() {
+        days
+    } else {
+        sessions
+            .iter()
+            .map(|session| session.started_at.date_naive())
+            .min()
+            .map(|earliest| (anchor.date_naive() - earliest).num_days().max(0) + 1)
+            .unwrap_or(60)
+    }
+}
+
+fn build_activity_stacks(
+    sessions: &[PlaybackSession],
+    anchor: DateTime<Utc>,
+    range: TimeRange,
+) -> (Vec<DailyMediaStack>, bool) {
+    let span_days = chart_span_days(range, sessions, anchor);
+    if range == TimeRange::All && span_days > 180 {
+        (build_monthly_stacks(sessions, anchor.date_naive()), true)
+    } else {
+        (
+            build_daily_stacks(sessions, anchor.date_naive(), span_days),
+            false,
+        )
+    }
+}
+
+fn month_start(date: NaiveDate) -> NaiveDate {
+    NaiveDate::from_ymd_opt(date.year(), date.month(), 1).unwrap_or(date)
+}
+
+fn next_month(date: NaiveDate) -> NaiveDate {
+    if date.month() == 12 {
+        NaiveDate::from_ymd_opt(date.year() + 1, 1, 1).unwrap_or(date)
+    } else {
+        NaiveDate::from_ymd_opt(date.year(), date.month() + 1, 1).unwrap_or(date)
+    }
+}
+
+fn build_monthly_stacks(sessions: &[PlaybackSession], end_date: NaiveDate) -> Vec<DailyMediaStack> {
+    let start = sessions
+        .iter()
+        .map(|session| month_start(session.started_at.date_naive()))
+        .min()
+        .unwrap_or_else(|| month_start(end_date));
+    let end = month_start(end_date);
+    let mut map: BTreeMap<NaiveDate, DailyMediaStack> = BTreeMap::new();
+    let mut cursor = start;
+    while cursor <= end {
+        map.insert(
+            cursor,
+            DailyMediaStack {
+                date: cursor,
+                movie_secs: 0,
+                episode_secs: 0,
+                audio_secs: 0,
+                other_secs: 0,
+                play_count: 0,
+            },
+        );
+        cursor = next_month(cursor);
+    }
+
+    for session in sessions {
+        let month = month_start(session.started_at.date_naive());
+        if let Some(entry) = map.get_mut(&month) {
+            entry.play_count += 1;
+            match session.media_type {
+                MediaType::Movie => entry.movie_secs += session.duration_secs,
+                MediaType::Episode => entry.episode_secs += session.duration_secs,
+                MediaType::Audio => entry.audio_secs += session.duration_secs,
+                MediaType::LiveTv | MediaType::Other => entry.other_secs += session.duration_secs,
+            }
+        }
+    }
+
+    map.into_values().collect()
 }
 
 fn build_daily_stacks(
@@ -1809,7 +1904,13 @@ fn compute_concurrency_curve(
         TimeRange::Days7 => 7 * 86_400,
         TimeRange::Days30 => 30 * 86_400,
         TimeRange::Days90 => 90 * 86_400,
-        TimeRange::Days365 | TimeRange::All => 90 * 86_400,
+        TimeRange::Days365 => 365 * 86_400,
+        TimeRange::All => sessions
+            .iter()
+            .map(|session| session.started_at.timestamp())
+            .min()
+            .map(|earliest| (anchor.timestamp() - earliest).max(86_400))
+            .unwrap_or(90 * 86_400),
     };
     let bucket_secs = (span_secs / num_buckets as i64).max(3600);
     let end_ep = anchor.timestamp();

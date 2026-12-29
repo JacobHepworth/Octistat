@@ -1,9 +1,9 @@
 use maud::{Markup, html};
 
 use crate::charts::{
-    fmt_duration_short, render_calendar_heatmap, render_concurrency_bandwidth_chart,
-    render_donut_chart, render_horizontal_bars, render_polar_clock_24h, render_sparkline,
-    render_weekday_hour_heatmap,
+    fmt_duration_short, genre_breakdown, render_calendar_heatmap,
+    render_concurrency_bandwidth_chart, render_donut_chart, render_horizontal_bars,
+    render_polar_clock_24h, render_sparkline, render_weekday_hour_heatmap,
 };
 use crate::models::{ActiveStream, MediaType, OverviewAnalytics, PlayMethod};
 use crate::ui::layout::{fmt_bytes, fmt_int};
@@ -21,7 +21,7 @@ fn stream(s: &ActiveStream) -> Markup {
         _ => r#"<rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8"/>"#,
     };
     html! {
-        details class="stream" {
+        details class="stream" data-session=(s.session_key) {
             summary {
                 span class="name" {
                     svg aria-hidden="true" viewBox="0 0 24 24" { (maud::PreEscaped(icon)) }
@@ -88,10 +88,18 @@ fn daily(data: &OverviewAnalytics) -> Markup {
     let sessions = days.iter().map(|d| d.play_count).max().unwrap_or(0) as f64;
     let step = (hours / 3.).ceil().max(1.);
     let count_step = (sessions / 3.).ceil().max(1.);
+    let monthly = data.activity_by_month;
+    let stamp = |date: chrono::NaiveDate| {
+        if monthly {
+            date.format("%b %Y").to_string()
+        } else {
+            date.format("%b %d, %Y").to_string()
+        }
+    };
     html! {
         figure {
             figcaption class="line" {
-                div { b {"Daily activity"} p class="sub" {(first.date.format("%b %d, %Y")) " – " (last.date.format("%b %d, %Y")) " · UTC"} }
+                div { b {(if monthly {"Monthly activity"} else {"Daily activity"})} p class="sub" {(stamp(first.date)) " – " (stamp(last.date)) " · UTC"} }
                 div class="switch" role="group" aria-label="Daily measure" {
                     button type="button" aria-pressed="true" data-series="hours" {"Hours"}
                     button type="button" aria-pressed="false" data-series="sessions" {"Sessions"}
@@ -117,7 +125,7 @@ fn daily(data: &OverviewAnalytics) -> Markup {
                             }
                             i class="sessions" style=(format!("--color:var(--accent);height:{}%",d.play_count as f64*100./(3.*count_step))) {}
                             @if idx%(days.len().div_ceil(6))==0 && idx+days.len().div_ceil(12)<days.len() {
-                                span class=(if idx%(2*days.len().div_ceil(6))==0 {""} else {"minor"}) {(d.date.format("%b %d"))}
+                                span class=(if idx%(2*days.len().div_ceil(6))==0 {""} else {"minor"}) {(if monthly { d.date.format("%b %Y") } else { d.date.format("%b %d") })}
                             }
                         }
                     }
@@ -126,11 +134,57 @@ fn daily(data: &OverviewAnalytics) -> Markup {
             details class="values" {
                 summary {"Daily values"}
                 div class="table-scroll" { table class="data-table" {
-                    thead { tr { @for h in ["Date (UTC)","TV","Movies","Audio","Other","Total time","Sessions"] { th {(h)} } } }
-                    tbody { @for d in days { tr { td {(d.date)} @for secs in [d.episode_secs,d.movie_secs,d.audio_secs,d.other_secs,d.total_secs()] {
+                    thead { tr { @for h in [if monthly {"Month (UTC)"} else {"Date (UTC)"},"TV","Movies","Audio","Other","Total time","Sessions"] { th {(h)} } } }
+                    tbody { @for d in days { tr { td {(if monthly { d.date.format("%Y-%m").to_string() } else { d.date.to_string() })} @for secs in [d.episode_secs,d.movie_secs,d.audio_secs,d.other_secs,d.total_secs()] {
                         td {(format!("{}:{:02}:{:02}",secs/3600,secs/60%60,secs%60))}
                     } td {(d.play_count)} } } }
                 }}
+            }
+        }
+    }
+}
+
+pub fn render_live_panel(active_streams: &[ActiveStream]) -> Markup {
+    let n = active_streams.len();
+    let total: f64 = active_streams.iter().map(|s| s.bitrate_mbps).sum();
+    html! {
+        section data-widget="live" class="panel" {
+            div class="line live-head" { h2 {"Now playing"}
+                @if n>0 { span class="live" {(n) (if n==1 {" stream"} else {" streams"}) (format!(" · {total:.1} Mbps"))} }
+                @else {span class="sub" {"No active streams"}}
+            }
+            @for s in active_streams {(stream(s))}
+        }
+    }
+}
+
+fn render_user_genre_pies(data: &OverviewAnalytics) -> Markup {
+    html! {
+        section data-widget="user-genres" data-name="Genre mix by viewer" class="panel" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { "Genre mix by viewer" }
+                    div class="panel-sub" { "Watch time share by genre for each viewer in this period." }
+                }
+            }
+            div class="panel-body genre-pies" {
+                @if data.user_genres.is_empty() {
+                    p class="sub" { "No viewer genre data in this period." }
+                }
+                @for mix in &data.user_genres {
+                    article class="genre-pie" {
+                        h3 { a class="row-link" href=(format!("/users/{}?range={}", url_enc(&mix.user_id), data.range.code())) { (mix.username) } }
+                        @if mix.preferences.genres.is_empty() {
+                            p class="sub" { "No genre tags for this viewer." }
+                        } @else {
+                            (render_donut_chart(
+                                &genre_breakdown(&mix.preferences.genres, 6),
+                                &format!("{:.0}%", 100.0 * mix.preferences.tagged_secs as f64 / mix.preferences.total_secs.max(1) as f64),
+                                "TAGGED"
+                            ))
+                        }
+                    }
+                }
             }
         }
     }
@@ -153,7 +207,6 @@ pub fn render_overview(
             }
         }};
     }
-    let total: f64 = active_streams.iter().map(|s| s.bitrate_mbps).sum();
     html! {
         dialog id="home-settings" aria-labelledby="settings-title" {
             form method="dialog" {
@@ -186,13 +239,7 @@ pub fn render_overview(
             div class="panel panel-body" {"No sessions in this period. " a class="row-link" href="/?range=all" {"Show all history"} }
         }
         div id="home-panels" {
-        section data-widget="live" class="panel" {
-            div class="line live-head" { h2 {"Now playing"}
-                @if n>0 { span class="live" {(n) (if n==1 {" stream"} else {" streams"}) (format!(" · {total:.1} Mbps"))} }
-                @else {span class="sub" {"No active streams"}}
-            }
-            @for s in active_streams {(stream(s))}
-        }
+        (render_live_panel(active_streams))
         section data-widget="summary" class="panel" {
             div class="line summary-head" {
                 h2 {"Activity"}
@@ -237,6 +284,7 @@ pub fn render_overview(
                 }
             }
         div data-widget="preferences" {(crate::ui::layout::preferences(&data.preferences))}
+        (render_user_genre_pies(data))
         section data-widget="viewers" class="panel" {
             div class="panel-head" {
                 div {

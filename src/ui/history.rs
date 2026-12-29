@@ -21,15 +21,17 @@ pub fn render_history_page(
     let page_size = filter.limit.max(1);
     let cur_page = (filter.offset / page_size) + 1;
     let total_pages = (total_matching.max(1) as usize).div_ceil(page_size);
+    let cur_range = filter.range.map(|range| range.code()).unwrap_or("all");
 
     let build_page_url = |new_offset: usize| -> String {
         format!(
-            "/history?user_id={}&media_type={}&play_method={}&source={}&q={}&offset={}&limit={}",
+            "/history?user_id={}&media_type={}&play_method={}&source={}&q={}&range={}&offset={}&limit={}",
             url_enc(cur_user),
             url_enc(cur_mt),
             url_enc(cur_pm),
             url_enc(cur_src),
             url_enc(cur_q),
+            cur_range,
             new_offset,
             page_size
         )
@@ -49,6 +51,7 @@ pub fn render_history_page(
             }
             div class="panel-body" {
                 form method="get" action="/history" class="history-filters" {
+                    input type="hidden" name="range" value=(cur_range);
                     div class="field" {
                         label for="history-1" { "Search title, device or user" }
                         input id="history-1" type="text" name="q" value=(cur_q) placeholder="e.g. Severance, Apple TV, HEVC...";

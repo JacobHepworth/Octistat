@@ -13,7 +13,10 @@ use octistat::{
     db::Database,
     demo::seed_demo_data,
     importer::{ImportOptions, import_bytes},
-    models::{BatchIdentityChanges, BatchLinkPair, MediaServer, PlayMethod, ServerKind, TimeRange},
+    models::{
+        BatchIdentityChanges, BatchLinkPair, MediaServer, MediaType, NewPlaybackSession,
+        PlayMethod, ServerKind, TimeRange,
+    },
     sync::TelemetryEngine,
     web::{AppState, build_router},
 };
@@ -620,12 +623,19 @@ async fn test_in_process_mock_ferrofin_sync_and_dashboard_routes() {
             .unwrap();
         let body_txt = String::from_utf8_lossy(&body_bytes);
         if uri == "/?range=30d" {
-            assert_eq!(body_txt.matches("data-widget=\"").count(), 12);
+            assert_eq!(
+                body_txt.matches("<section data-widget=\"").count()
+                    + body_txt.matches("<div data-widget=\"").count(),
+                13
+            );
             assert_eq!(body_txt.matches("data-metric=\"").count(), 10);
             for marker in [
                 "id=\"customize\"",
                 "id=\"home-settings\"",
                 "octistat.overview.v1",
+                "Genre mix by viewer",
+                "/partials/live",
+                "EventSource",
             ] {
                 assert!(body_txt.contains(marker), "Missing {marker}");
             }
@@ -1513,4 +1523,117 @@ async fn login_locks_out_after_repeated_failures() {
             .get("content-security-policy")
             .is_some()
     );
+}
+
+fn history_session(id: &str, started: chrono::DateTime<chrono::Utc>) -> NewPlaybackSession {
+    NewPlaybackSession {
+        fingerprint: id.to_string(),
+        server_id: "archive".into(),
+        user_id: "usr_archive".into(),
+        username: "Archive".into(),
+        item_id: format!("item_{id}"),
+        library_id: None,
+        media_type: MediaType::Movie,
+        item_name: format!("Title {id}"),
+        series_name: None,
+        season_name: None,
+        season_number: None,
+        episode_number: None,
+        started_at: started,
+        ended_at: started + chrono::Duration::hours(2),
+        duration_secs: 7200,
+        paused_secs: 0,
+        runtime_secs: Some(7200),
+        percent_complete: 100.0,
+        completed: true,
+        play_method: PlayMethod::DirectPlay,
+        client_name: "Infuse".into(),
+        device_name: "Apple TV".into(),
+        platform: None,
+        ip_address: None,
+        video_codec: None,
+        audio_codec: None,
+        target_video_codec: None,
+        target_audio_codec: None,
+        resolution: None,
+        container: None,
+        bitrate_kbps: None,
+        source: "jellystat".into(),
+        is_demo: false,
+    }
+}
+
+#[test]
+fn all_time_charts_cover_imported_years() {
+    let db = Database::open_in_memory().unwrap();
+    let old = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2020, 8, 22, 5, 51, 40).unwrap();
+    let recent = chrono::Utc::now() - chrono::Duration::days(2);
+    db.insert_playback_session(&history_session("old", old))
+        .unwrap();
+    db.insert_playback_session(&history_session("recent", recent))
+        .unwrap();
+
+    let all = db.overview_analytics(TimeRange::All).unwrap();
+    assert_eq!(all.total_plays, 2);
+    assert!(all.activity_by_month);
+    assert_eq!(
+        all.daily_stacks.first().unwrap().date.to_string(),
+        "2020-08-01"
+    );
+    assert!(all.daily_stacks.iter().any(
+        |bucket| bucket.play_count > 0 && bucket.date.format("%Y-%m").to_string() == "2020-08"
+    ));
+
+    let year = db.overview_analytics(TimeRange::Days365).unwrap();
+    assert!(!year.activity_by_month);
+    assert_eq!(year.daily_stacks.len(), 365);
+}
+
+#[tokio::test]
+async fn live_partial_and_overview_genre_pies_render() {
+    let db = Database::open_in_memory().unwrap();
+    let engine = TelemetryEngine::new(db.clone());
+    seed_demo_data(&db, Some(&engine)).unwrap();
+    let app = build_router(AppState::new(db, engine, false));
+
+    let overview = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/?range=all")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overview.status(), StatusCode::OK);
+    let overview_html = String::from_utf8(
+        to_bytes(overview.into_body(), 20 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(overview_html.contains("Genre mix by viewer"));
+    assert!(overview_html.contains("donut-svg"));
+
+    let live = app
+        .oneshot(
+            Request::builder()
+                .uri("/partials/live")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    let live_html = String::from_utf8(
+        to_bytes(live.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(live_html.contains("data-widget=\"live\""));
+    assert!(live_html.contains("Now playing"));
 }

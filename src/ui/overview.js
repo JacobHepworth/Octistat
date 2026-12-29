@@ -54,6 +54,12 @@
   } catch { /* Storage can be disabled or contain invalid JSON. */ }
   apply(current);
   trigger.hidden = false;
+  document.addEventListener('octistat:live', () => {
+    for (const node of home.children) {
+      if (node.dataset.widget) widgets.set(node.dataset.widget, node);
+    }
+    apply(current);
+  });
 
   function option(id, name, selected) {
     const label = document.createElement('label');

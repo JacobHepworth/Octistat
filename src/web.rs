@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::{
     Form, Json, Router,
-    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, FromRequestParts, Multipart, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
-    middleware,
+    middleware::{self, Next},
     response::{
         Html, IntoResponse, Redirect, Response,
         sse::{Event, KeepAlive, Sse},
@@ -26,6 +28,10 @@ use crate::db::queries::HistoryFilter;
 use crate::demo::seed_demo_data;
 use crate::importer::{ImportOptions, import_bytes};
 use crate::models::{BatchIdentityChanges, MediaServer, ServerKind, TimeRange, WebhookConfig};
+use crate::security::{
+    CookieSecureMode, LoginGuard, apply_security_headers, client_key, connect_addr,
+    cookie_should_be_secure, request_is_https, setup_token_matches, validate_outbound_http_url,
+};
 use crate::sync::TelemetryEngine;
 use crate::ui::{
     auth_pages::{render_login_page, render_setup_page},
@@ -44,6 +50,24 @@ pub struct AppState {
     pub db: Database,
     pub engine: TelemetryEngine,
     pub require_auth: bool,
+    pub setup_token: Option<Arc<str>>,
+    pub login_guard: Arc<LoginGuard>,
+    pub trust_proxy: bool,
+    pub cookie_secure: CookieSecureMode,
+}
+
+impl AppState {
+    pub fn new(db: Database, engine: TelemetryEngine, require_auth: bool) -> Self {
+        Self {
+            db,
+            engine,
+            require_auth,
+            setup_token: None,
+            login_guard: Arc::new(LoginGuard::new()),
+            trust_proxy: false,
+            cookie_secure: CookieSecureMode::Auto,
+        }
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -114,7 +138,102 @@ pub fn build_router(state: AppState) -> Router {
         // Support large 512 MB Jellystat .bac/.jsonl/.sql & Tautulli tautulli.db SQLite uploads
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(CompressionLayer::new())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
         .with_state(state)
+}
+
+async fn security_headers_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let https = request_is_https(req.headers(), state.trust_proxy)
+        || matches!(state.cookie_secure, CookieSecureMode::Always);
+    let mut response = next.run(req).await;
+    apply_security_headers(response.headers_mut(), https);
+    response
+}
+
+struct ClientAddr(Option<SocketAddr>);
+
+impl<S> FromRequestParts<S> for ClientAddr
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(connect_addr(&parts.extensions)))
+    }
+}
+
+fn session_cookie(state: &AppState, headers: &HeaderMap, token: &str, max_age_secs: i64) -> String {
+    build_session_cookie(
+        token,
+        max_age_secs,
+        cookie_should_be_secure(state.cookie_secure, headers, state.trust_proxy),
+    )
+}
+
+fn setup_redirect(path: &str, token: Option<&str>) -> Redirect {
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        Redirect::to(&format!("{path}&token={}", url_enc(token)))
+    } else {
+        Redirect::to(path)
+    }
+}
+
+fn require_setup_token(state: &AppState, provided: Option<&str>) -> Result<(), Response> {
+    if let Some(expected) = state.setup_token.as_deref()
+        && !setup_token_matches(expected, provided)
+    {
+        return Err(
+            setup_redirect("/setup?error=Setup%20token%20required", provided).into_response(),
+        );
+    }
+    Ok(())
+}
+
+fn login_locked_response(retry_after: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after.to_string())],
+        Html(
+            "<h2>Too many sign-in attempts</h2><p>Wait a few minutes and try again.</p>"
+                .to_string(),
+        ),
+    )
+        .into_response()
+}
+
+fn request_is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    if let Some(tok) = extract_cookie(headers, SESSION_COOKIE_NAME)
+        && state
+            .db
+            .validate_session_principal(&tok)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return true;
+    }
+    headers
+        .get("x-octistat-key")
+        .or_else(|| headers.get("x-statfin-key"))
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+        })
+        .is_some_and(|key| state.db.validate_api_token(key).unwrap_or(false))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -123,6 +242,7 @@ struct RangeQuery {
     days: Option<usize>,
     flash: Option<String>,
     error: Option<String>,
+    token: Option<String>,
 }
 
 // ============================================================================
@@ -136,7 +256,20 @@ async fn page_setup(
     if state.db.has_admin_account()? {
         return Ok(Redirect::to("/").into_response());
     }
-    Ok(Html(render_setup_page(q.error.as_deref()).into_string()).into_response())
+    let token_ok = state
+        .setup_token
+        .as_deref()
+        .is_none_or(|expected| setup_token_matches(expected, q.token.as_deref()));
+    Ok(Html(
+        render_setup_page(
+            q.error.as_deref(),
+            state.setup_token.is_some(),
+            token_ok,
+            q.token.as_deref().filter(|_| token_ok),
+        )
+        .into_string(),
+    )
+    .into_response())
 }
 
 #[derive(Deserialize)]
@@ -144,24 +277,40 @@ struct SetupForm {
     username: String,
     password: String,
     confirm_password: String,
+    setup_token: Option<String>,
 }
 
 async fn action_setup(
     State(state): State<AppState>,
+    connect: ClientAddr,
+    req_headers: HeaderMap,
     Form(form): Form<SetupForm>,
 ) -> Result<Response, AppError> {
     if state.db.has_admin_account()? {
         return Ok(Redirect::to("/login").into_response());
     }
+    let client = client_key(connect.0, &req_headers, state.trust_proxy);
+    if let Err(retry) = state.login_guard.check(&client) {
+        return Ok(login_locked_response(retry));
+    }
+    if let Err(resp) = require_setup_token(&state, form.setup_token.as_deref()) {
+        state.login_guard.record_failure(&client);
+        return Ok(resp);
+    }
     if form.password != form.confirm_password {
-        return Ok(Redirect::to("/setup?error=Passwords%20do%20not%20match").into_response());
+        return Ok(setup_redirect(
+            "/setup?error=Passwords%20do%20not%20match",
+            form.setup_token.as_deref(),
+        )
+        .into_response());
     }
     match state
         .db
         .create_initial_admin(&form.username, &form.password)
     {
         Ok(session_token) => {
-            let cookie = build_session_cookie(&session_token, 30 * 86_400);
+            state.login_guard.record_success(&client);
+            let cookie = session_cookie(&state, &req_headers, &session_token, 30 * 86_400);
             let mut headers = HeaderMap::new();
             headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
             Ok((
@@ -171,7 +320,12 @@ async fn action_setup(
                 .into_response())
         }
         Err(e) => {
-            Ok(Redirect::to(&format!("/setup?error={}", url_enc(&e.to_string()))).into_response())
+            state.login_guard.record_failure(&client);
+            Ok(setup_redirect(
+                &format!("/setup?error={}", url_enc(&e.to_string())),
+                form.setup_token.as_deref(),
+            )
+            .into_response())
         }
     }
 }
@@ -195,14 +349,33 @@ struct MediaServerSetupForm {
     username: String,
     password: String,
     api_key: Option<String>,
+    setup_token: Option<String>,
 }
 
 async fn action_setup_media_server(
     State(state): State<AppState>,
+    connect: ClientAddr,
+    req_headers: HeaderMap,
     Form(form): Form<MediaServerSetupForm>,
 ) -> Result<Response, AppError> {
     if state.db.has_admin_account()? {
         return Ok(Redirect::to("/login").into_response());
+    }
+    let client = client_key(connect.0, &req_headers, state.trust_proxy);
+    if let Err(retry) = state.login_guard.check(&client) {
+        return Ok(login_locked_response(retry));
+    }
+    if let Err(resp) = require_setup_token(&state, form.setup_token.as_deref()) {
+        state.login_guard.record_failure(&client);
+        return Ok(resp);
+    }
+    if let Err(e) = validate_outbound_http_url(&form.server_url) {
+        state.login_guard.record_failure(&client);
+        return Ok(setup_redirect(
+            &format!("/setup?error={}", url_enc(&e.to_string())),
+            form.setup_token.as_deref(),
+        )
+        .into_response());
     }
 
     let auth_res = match state
@@ -212,15 +385,20 @@ async fn action_setup_media_server(
     {
         Ok(r) => r,
         Err(e) => {
-            return Ok(
-                Redirect::to(&format!("/setup?error={}", url_enc(&e.to_string()))).into_response(),
-            );
+            state.login_guard.record_failure(&client);
+            return Ok(setup_redirect(
+                &format!("/setup?error={}", url_enc(&e.to_string())),
+                form.setup_token.as_deref(),
+            )
+            .into_response());
         }
     };
 
     if !auth_res.is_admin {
-        return Ok(Redirect::to(
+        state.login_guard.record_failure(&client);
+        return Ok(setup_redirect(
             "/setup?error=Initial%20setup%20requires%20a%20Ferrofin%20or%20Jellyfin%20Administrator%20account",
+            form.setup_token.as_deref(),
         )
         .into_response());
     }
@@ -261,7 +439,8 @@ async fn action_setup_media_server(
         true,
         "ferrofin_jellyfin",
     )?;
-    let cookie = build_session_cookie(&session_tok, 30 * 86_400);
+    state.login_guard.record_success(&client);
+    let cookie = session_cookie(&state, &req_headers, &session_tok, 30 * 86_400);
     let mut headers = HeaderMap::new();
     headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
     Ok((
@@ -282,8 +461,15 @@ struct LoginForm {
 
 async fn action_login(
     State(state): State<AppState>,
+    connect: ClientAddr,
+    req_headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Result<Response, AppError> {
+    let client = client_key(connect.0, &req_headers, state.trust_proxy);
+    if let Err(retry) = state.login_guard.check(&client) {
+        return Ok(login_locked_response(retry));
+    }
+
     // 1. Try authenticating against configured Ferrofin / Jellyfin servers first!
     let servers = state.db.list_servers()?;
     let allow_viewers = state.db.allow_viewer_login()?;
@@ -346,7 +532,8 @@ async fn action_login(
                 auth_res.is_admin,
                 origin,
             )?;
-            let cookie = build_session_cookie(&session_tok, 30 * 86_400);
+            state.login_guard.record_success(&client);
+            let cookie = session_cookie(&state, &req_headers, &session_tok, 30 * 86_400);
             let mut headers = HeaderMap::new();
             headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
 
@@ -360,6 +547,7 @@ async fn action_login(
     }
 
     if viewer_denied {
+        state.login_guard.record_failure(&client);
         return Ok(Redirect::to(
             "/login?error=Administrator%20account%20required%20(personal%20viewer%20login%20is%20disabled)",
         )
@@ -371,12 +559,14 @@ async fn action_login(
         .db
         .authenticate_local_admin(&form.username, &form.password)?
     {
-        let cookie = build_session_cookie(&token, 30 * 86_400);
+        state.login_guard.record_success(&client);
+        let cookie = session_cookie(&state, &req_headers, &token, 30 * 86_400);
         let mut headers = HeaderMap::new();
         headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
         return Ok((headers, Redirect::to("/")).into_response());
     }
 
+    state.login_guard.record_failure(&client);
     Ok(
         Redirect::to("/login?error=Invalid%20Ferrofin%20%2F%20Jellyfin%20or%20admin%20credentials")
             .into_response(),
@@ -398,7 +588,7 @@ async fn action_logout(State(state): State<AppState>, req_headers: HeaderMap) ->
     if let Some(tok) = extract_cookie(&req_headers, SESSION_COOKIE_NAME) {
         let _ = state.db.revoke_session_token(&tok);
     }
-    let clear_cookie = build_session_cookie("", 0);
+    let clear_cookie = session_cookie(&state, &req_headers, "", 0);
     let mut headers = HeaderMap::new();
     headers.insert(header::SET_COOKIE, clear_cookie.parse().unwrap());
     (headers, Redirect::to("/login")).into_response()
@@ -418,14 +608,14 @@ async fn page_overview(
     let servers = state.db.list_servers()?;
     let active = state.engine.active_streams();
 
-    let body = render_overview(&analytics, &active, health.total_sessions == 0);
+    let body = render_overview(&analytics, &active, &health);
     let markup = render_shell(
         &PageShell {
             title: "Overview",
             active_tab: NavTab::Overview,
             range,
             range_base_path: "/",
-            show_range_picker: false,
+            show_range_picker: health.total_sessions > 0,
             health: &health,
             servers: Some(&servers),
             recorder_alive: state.engine.recorder_loop_alive(),
@@ -697,9 +887,19 @@ async fn page_import(
 // JSON API & Form Handlers
 // ============================================================================
 
-async fn api_health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, AppError> {
-    let h = state.db.health()?;
+async fn api_health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AppError> {
     let has_admin = state.db.has_admin_account()?;
+    if state.require_auth && !request_is_authenticated(&state, &headers) {
+        return Ok(Json(serde_json::json!({
+            "status": "ok",
+            "setup_required": !has_admin,
+        })));
+    }
+
+    let h = state.db.health()?;
     let servers = state.db.list_servers()?;
     let enabled: Vec<_> = servers.iter().filter(|s| s.enabled).collect();
     let errored = enabled.iter().filter(|s| s.last_error.is_some()).count();
@@ -1172,6 +1372,12 @@ async fn action_upsert_server(
     State(state): State<AppState>,
     Form(form): Form<UpsertServerForm>,
 ) -> Result<Redirect, AppError> {
+    if let Err(e) = validate_outbound_http_url(&form.url) {
+        return Ok(redirect_with_flash(
+            "/import",
+            &format!("Server URL rejected: {e}"),
+        ));
+    }
     let mut srv = MediaServer::new(
         form.name.trim().to_owned(),
         &form.url,
@@ -1375,6 +1581,12 @@ async fn action_add_webhook(
     State(state): State<AppState>,
     Form(form): Form<AddWebhookForm>,
 ) -> Result<Redirect, AppError> {
+    if let Err(e) = validate_outbound_http_url(&form.url) {
+        return Ok(redirect_with_flash(
+            "/import",
+            &format!("Webhook URL rejected: {e}"),
+        ));
+    }
     state.db.add_webhook(&WebhookConfig {
         id: 0,
         name: form.name.trim().to_string(),

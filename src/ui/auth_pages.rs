@@ -3,7 +3,12 @@ use maud::{DOCTYPE, Markup, PreEscaped, html};
 use crate::models::MediaServer;
 use crate::ui::layout::{DASHBOARD_CSS, OCTOPUS_FAVICON_URI, render_octopus_icon};
 
-pub fn render_setup_page(error_msg: Option<&str>) -> Markup {
+pub fn render_setup_page(
+    error_msg: Option<&str>,
+    require_token: bool,
+    token_accepted: bool,
+    setup_token: Option<&str>,
+) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -30,11 +35,28 @@ pub fn render_setup_page(error_msg: Option<&str>) -> Markup {
                             }
                         }
 
+                        @if require_token && !token_accepted {
+                            p style="color:var(--text-muted); font-size:13px;" {
+                                "Enter the one-time setup token printed in the Octistat server logs."
+                            }
+                            form method="get" action="/setup" style="display:flex; flex-direction:column; gap:12px;" {
+                                div class="field" {
+                                    label for="auth_pages-token" { "Setup token" }
+                                    input id="auth_pages-token" type="password" name="token" required autocomplete="off" autofocus;
+                                }
+                                button type="submit" class="btn btn-primary" style="margin-top:4px; padding:10px; font-size:13px;" {
+                                    "Continue"
+                                }
+                            }
+                        } @else {
                         // Primary Option: Sign in directly with Ferrofin / Jellyfin Admin Account
                         form method="post" action="/setup/media-server" style="display:flex; flex-direction:column; gap:12px;" {
+                            @if let Some(token) = setup_token {
+                                input type="hidden" name="setup_token" value=(token);
+                            }
                             div class="field" {
                                 label for="auth_pages-1" { "Server URL" }
-                                input id="auth_pages-1" type="url" name="server_url" placeholder="http://192.168.1.101:8096" required autofocus;
+                                input id="auth_pages-1" type="url" name="server_url" placeholder="http://192.168.1.10:8096" required autofocus;
                             }
                             div class="grid-2" style="gap:10px;" {
                                 div class="field" {
@@ -76,24 +98,28 @@ pub fn render_setup_page(error_msg: Option<&str>) -> Markup {
                                 "Set up a local administrator instead"
                             }
                             form method="post" action="/setup" style="display:flex; flex-direction:column; gap:11px; margin-top:12px;" {
+                                @if let Some(token) = setup_token {
+                                    input type="hidden" name="setup_token" value=(token);
+                                }
                                 div class="field" {
                                     label for="auth_pages-7" { "Local Admin Username" }
                                     input id="auth_pages-7" type="text" name="username" placeholder="admin" required;
                                 }
                                 div class="grid-2" style="gap:10px;" {
                                     div class="field" {
-                                        label for="auth_pages-8" { "Password (min 6 chars)" }
-                                        input id="auth_pages-8" type="password" name="password" required minlength="6";
+                                        label for="auth_pages-8" { "Password (min 12 chars)" }
+                                        input id="auth_pages-8" type="password" name="password" required minlength="12";
                                     }
                                     div class="field" {
                                         label for="auth_pages-9" { "Confirm Password" }
-                                        input id="auth_pages-9" type="password" name="confirm_password" required minlength="6";
+                                        input id="auth_pages-9" type="password" name="confirm_password" required minlength="12";
                                     }
                                 }
                                 button type="submit" class="btn" {
                                     "Create Standalone Local Admin"
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -107,11 +133,6 @@ pub fn render_login_page(
     servers: &[MediaServer],
     allow_viewer_login: bool,
 ) -> Markup {
-    let sso_names: Vec<String> = servers
-        .iter()
-        .map(|s| s.detected_product.clone().unwrap_or_else(|| s.name.clone()))
-        .collect();
-
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -130,13 +151,11 @@ pub fn render_login_page(
                     div class="panel-body" style="padding:20px; display:flex; flex-direction:column; gap:14px;" {
                         @if !servers.is_empty() {
                             p style="font-size:12.5px; color:var(--text-muted);" {
-                                "Sign in using your "
-                                strong style="color:#f8fafc;" { (sso_names.join(" / ")) }
-                                " account credentials."
+                                "Sign in with a connected media server account."
                                 @if allow_viewer_login {
                                     " Viewers open their own timeline."
                                 } @else {
-                                    " (Administrator accounts only.)"
+                                    " Administrator accounts only."
                                 }
                             }
                         }

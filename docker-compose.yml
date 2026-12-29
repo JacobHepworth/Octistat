@@ -5,7 +5,7 @@ services:
     container_name: octistat
     restart: unless-stopped
     ports:
-      - "${OCTISTAT_PORT:-8097}:8097"
+      - "127.0.0.1:${OCTISTAT_PORT:-8097}:8097"
     environment:
       - OCTISTAT_DB=/data/octistat.db
       - OCTISTAT_BIND=0.0.0.0:8097
@@ -13,6 +13,8 @@ services:
       - OCTISTAT_API_KEY
       - OCTISTAT_SERVER_NAME
       - OCTISTAT_POLL_INTERVAL
+      - OCTISTAT_TRUST_PROXY
+      - OCTISTAT_SECURE_COOKIES
       - FERROFIN_URL
       - FERROFIN_API_KEY
       - JELLYFIN_URL

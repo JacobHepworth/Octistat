@@ -180,6 +180,15 @@ impl TelemetryEngine {
             .pool_idle_timeout(Duration::from_secs(30))
             .tcp_keepalive(Duration::from_secs(30))
             .user_agent(concat!("Octistat/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("too many redirects");
+                }
+                if crate::security::validate_outbound_http_url(attempt.url().as_str()).is_err() {
+                    return attempt.stop();
+                }
+                attempt.follow()
+            }))
             .build()
             .expect("Failed to build HTTP client");
         let (events_tx, _) = broadcast::channel(64);

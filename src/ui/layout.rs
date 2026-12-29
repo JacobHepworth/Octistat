@@ -120,6 +120,9 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
                                 @if shell.servers.is_some() {
                                     a href="/import#connections" class=(format!("status {}", server_badge.1)) { (server_badge.0) }
                                 }
+                                @if shell.show_range_picker && shell.active_tab==NavTab::Overview {
+                                    button id="customize" class="btn" aria-haspopup="dialog" hidden { "Customize" }
+                                }
                                 @if shell.show_range_picker { (range_picker(shell.range,shell.range_base_path)) }
                             }
                         }
@@ -149,6 +152,9 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
 
                 div id="hud-tooltip" class="hud-tooltip" hidden {}
                 script { (PreEscaped(PROGRESSIVE_JS)) }
+                @if shell.active_tab==NavTab::Overview && shell.show_range_picker {
+                    script { (PreEscaped(include_str!("overview.js"))) }
+                }
             }
         }
     }

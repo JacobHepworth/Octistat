@@ -5,6 +5,7 @@ pub mod demo;
 pub mod importer;
 pub mod models;
 pub mod preferences;
+pub mod security;
 pub mod sync;
 pub mod ui;
 pub mod web;

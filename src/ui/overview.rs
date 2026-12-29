@@ -6,7 +6,7 @@ use crate::charts::{
     render_weekday_hour_heatmap,
 };
 use crate::models::{ActiveStream, MediaType, OverviewAnalytics, PlayMethod};
-use crate::ui::layout::{fmt_int, range_picker};
+use crate::ui::layout::{fmt_bytes, fmt_int};
 
 fn stream(s: &ActiveStream) -> Markup {
     let pct = (s.runtime_secs > 0)
@@ -38,14 +38,26 @@ fn stream(s: &ActiveStream) -> Markup {
                     @else { "Playing" }
                 }
                 svg class="arrow" aria-hidden="true" viewBox="0 0 24 24" { path d="m6 9 6 6 6-6" {} }
+                span class="stream-info" {
+                    span data-field="client" {(s.server_kind) " · " (s.client_name)}
+                    span data-field="video" {(s.video_pipeline)}
+                    span data-field="audio" {(s.audio_pipeline)}
+                    @if let Some(speed)=s.transcode_speed {span data-field="video" {(format!("{speed:.1}× speed"))}}
+                    span data-field="times" {
+                        (fmt_duration_short(s.position_secs))
+                        @if pct.is_some() {" / " (fmt_duration_short(s.runtime_secs))}
+                        @if s.paused_secs>0 {" · " (fmt_duration_short(s.paused_secs)) " paused"}
+                    }
+                }
             }
             div class="extra" {
                 a class="row-link" href=(format!("/users/{}",url_enc(&s.user_id))) {(s.username)}
-                " · " (s.item_name) " · " (fmt_duration_short(s.position_secs))
+                " · " (s.item_name) " · " (s.started_at.format("%H:%M UTC")) " · " (fmt_duration_short(s.position_secs))
                 @if pct.is_some() { " / " (fmt_duration_short(s.runtime_secs)) }
                 " · " (s.server_kind) " · " (s.client_name) " · " (s.device_name)
                 " · " (s.resolution) " · " (s.video_pipeline) " · " (s.audio_pipeline)
                 @if let Some(speed)=s.transcode_speed { (format!(" · {speed:.1}× speed")) }
+                " · Active " (fmt_duration_short(s.active_watch_secs)) " · Paused " (fmt_duration_short(s.paused_secs))
                 @if s.server_id != "demo_ferrofin" {
                     div class="stream-actions" {
                         form method="post" action="/api/v1/streams/message" style="display:flex; gap:4px; flex:1;" {
@@ -127,10 +139,10 @@ fn daily(data: &OverviewAnalytics) -> Markup {
 pub fn render_overview(
     data: &OverviewAnalytics,
     active_streams: &[ActiveStream],
-    fresh: bool,
+    health: &crate::models::DatabaseHealth,
 ) -> Markup {
     let n = active_streams.len();
-    if fresh && n == 0 {
+    if health.total_sessions == 0 && n == 0 {
         return html! {section class="panel panel-body" {
             h2 {"Start tracking playback"}
             p {"Connect Jellyfin or Ferrofin, import your history, or explore Octistat with sample data."}
@@ -143,44 +155,89 @@ pub fn render_overview(
     }
     let total: f64 = active_streams.iter().map(|s| s.bitrate_mbps).sum();
     html! {
-        section class="panel" {
+        dialog id="home-settings" aria-labelledby="settings-title" {
+            form method="dialog" {
+                div class="panel-head" {
+                    h2 id="settings-title" {"Customize overview"}
+                    button type="button" class="btn" id="close-settings" {"Cancel"}
+                }
+                div class="settings-body" {
+                    p class="sub" {"Choose what to show and move sections up or down. Saved in this browser."}
+                    div class="actions" {
+                        button type="button" class="btn" id="show-all" {"Show all"}
+                        button type="button" class="btn" id="compact" {"Compact"}
+                        button type="button" class="btn" id="defaults" {"Reset to defaults"}
+                    }
+                    h3 {"Summary metrics"}
+                    div id="metric-options" class="options" {}
+                    h3 {"Stream details and trends"}
+                    div id="field-options" class="options" {}
+                    h3 {"Sections"}
+                    div id="section-options" {}
+                }
+                div class="panel-head" {
+                    small role="alert" id="settings-error" {}
+                    button class="btn btn-primary" {"Save layout"}
+                }
+            }
+        }
+        p id="settings-status" role="status" hidden {}
+        @if data.total_plays==0 {
+            div class="panel panel-body" {"No sessions in this period. " a class="row-link" href="/?range=all" {"Show all history"} }
+        }
+        div id="home-panels" {
+        section data-widget="live" class="panel" {
             div class="line live-head" { h2 {"Now playing"}
                 @if n>0 { span class="live" {(n) (if n==1 {" stream"} else {" streams"}) (format!(" · {total:.1} Mbps"))} }
                 @else {span class="sub" {"No active streams"}}
             }
-            @for s in active_streams.iter().take(4) {(stream(s))}
-            @if n>4 {details {summary class="live-head" {"Show " (n-4) " more"} @for s in &active_streams[4..] {(stream(s))} }}
+            @for s in active_streams {(stream(s))}
         }
-        section {
-            div class="line activity" { h2 {"Activity"} (range_picker(data.range,"/")) }
-            div class="panel" {
-                @if data.total_plays==0 {
-                    div class="panel-body" {"No sessions in this period. " a class="row-link" href="/?range=all" {"Show all history"} }
-                } @else {
-                    dl {
-                        @for (name,val,delta) in [
-                            ("Watch time",format!("{:.1} h",data.total_watch_secs as f64/3600.),data.watch_delta_pct),
-                            ("Sessions",fmt_int(data.total_plays),data.plays_delta_pct),
-                            ("Viewers",data.active_users.to_string(),data.users_delta_pct)] {
-                            div { dt {(name)} dd {(val)} @if let Some(p)=delta { small {(format!("{p:+.1}% vs prior {}",data.range.code()))} } }
+        section data-widget="summary" class="panel" {
+            div class="line summary-head" {
+                h2 {"Activity"}
+                span class="sub" {(data.range.label())}
+            }
+            dl class="metrics" {
+                @for (id,name,val,delta,trend) in [
+                    ("watch","Watch time",format!("{:.1} h",data.total_watch_secs as f64/3600.),data.watch_delta_pct,Some(&data.watch_sparkline)),
+                    ("sessions","Sessions",fmt_int(data.total_plays),data.plays_delta_pct,Some(&data.plays_sparkline)),
+                    ("viewers","Viewers",data.active_users.to_string(),data.users_delta_pct,Some(&data.users_sparkline)),
+                    ("direct","Direct play",format!("{:.1}%",data.direct_play_pct),None,Some(&data.direct_sparkline)),
+                    ("peak","Peak streams",data.peak_concurrent_streams.to_string(),None,None),
+                    ("bandwidth","Peak bandwidth",format!("{:.1} Mbps",data.peak_bandwidth_mbps),None,None),
+                    ("completion","Avg. completion",format!("{:.1}%",data.avg_completion_pct),None,None),
+                    ("traffic","Estimated data",format!("{:.1} GB",data.est_total_data_gb),None,None),
+                    ("average","Avg. session",fmt_duration_short(data.total_watch_secs/data.total_plays.max(1)),None,None),
+                    ("transcodes","Transcodes",fmt_int(data.transcode_count),None,None)
+                ] {
+                    div data-metric=(id) {
+                        dt {(name)}
+                        dd {
+                            @if data.total_plays==0 && matches!(id,"average"|"direct"|"completion") {"—"} @else {(val)}
+                            @if let Some(values)=trend && data.total_plays>0 {
+                                @let days=values.len().min(data.range.days().unwrap_or(14) as usize);
+                                span data-field="trends" title=(format!("Last {days} days")) {
+                                    (render_sparkline(&values[values.len()-days..],"#74d6bd",58,22))
+                                }
+                            }
                         }
-                        div {dt {"Direct play"} dd {(format!("{:.1}%",data.direct_play_pct))} small {(data.transcode_count) " transcodes"}}
+                        @if let Some(p)=delta { small {(format!("{p:+.1}% vs prior {}",data.range.code()))} }
+                        @if id=="direct" { small {(data.transcode_count) " transcodes"} }
                     }
-                    (daily(data))
-                    div class="panel-body sub" {(format!("{:.1}% average completion · {:.1} GB estimated data",data.avg_completion_pct,data.est_total_data_gb))}
                 }
             }
         }
-        @if data.total_plays>0 {
-            section class="panel" {
+        section data-widget="daily" data-name="Daily chart" class="panel" {(daily(data))}
+        section data-widget="network" class="panel" {
                 div class="panel-head" {h2 {"Network load"} span class="sub" {"Peak streams · " (data.peak_concurrent_streams) "  /  Peak bandwidth · " (format!("{:.1} Mbps",data.peak_bandwidth_mbps))}}
                 div class="panel-body" {
                     div class="chart-legend-inline" {span style="color:var(--cyan)" {"Streams"} span style="color:var(--rose)" {"Transcodes"} span style="color:var(--amber)" {"Dashed · Mbps"}}
                     (render_concurrency_bandwidth_chart(&data.concurrency_series,185))
                 }
             }
-        (crate::ui::layout::preferences(&data.preferences))
-        section class="panel" {
+        div data-widget="preferences" {(crate::ui::layout::preferences(&data.preferences))}
+        section data-widget="viewers" class="panel" {
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { "Viewers" }
@@ -245,7 +302,7 @@ pub fn render_overview(
         }
 
         // Top Series & Top Movies Side-by-Side
-        section class="grid-2" {
+        section data-widget="titles" data-name="Top series and movies" class="grid-2" {
             div class="panel" {
                 div class="panel-head" {
                     h2 class="panel-title" { "Most Watched TV Series" }
@@ -318,8 +375,8 @@ pub fn render_overview(
                     }
                 }
             }
-        }        // Full-Width 365-Day Activity Calendar Heatmap
-        section class="panel" {
+        }
+        section data-widget="calendar" class="panel" {
             div class="panel-head" {
                 h2 class="panel-title" { "Watch calendar" }
                 span class="panel-sub mono" { "Last 365 days" }
@@ -330,7 +387,7 @@ pub fn render_overview(
         }
 
         // Temporal Habits + Stream Decisions Row
-        section class="grid-main-side" {
+        section data-widget="habits" data-name="Viewing patterns and methods" class="grid-main-side" {
             div class="panel" {
                 div class="panel-head" {
                     h2 class="panel-title" { "Viewing patterns" }
@@ -367,7 +424,7 @@ pub fn render_overview(
         }
 
         // Technical Telemetry Breakdowns (4 columns in 2x2 or 3-col)
-        section class="grid-3" {
+        section data-widget="technical" data-name="Clients, codecs and sources" class="grid-3" {
             div class="panel" {
                 div class="panel-head" {
                     h2 class="panel-title" { "Client Applications" }
@@ -389,18 +446,53 @@ pub fn render_overview(
                 }
                 div class="panel-body" style="display:flex; flex-direction:column; gap:14px;" {
                     (render_horizontal_bars(&data.resolutions))
-                    @if data.sources_breakdown.len() > 1 {
+                    @if !data.sources_breakdown.is_empty() {
                         div style="border-top:1px solid var(--border); padding-top:10px;" {
-                            div style="font-size:12px; color:var(--text-dim); margin-bottom:6px;" class="mono" { "TELEMETRY PROVENANCE" }
+                            div style="font-size:12px; color:var(--text-dim); margin-bottom:6px;" class="mono" { "Sources" }
                             (render_horizontal_bars(&data.sources_breakdown))
                         }
                     }
                 }
             }
         }
-
+        section data-widget="recent" class="panel" {
+            div class="panel-head" { h2 {"Recent sessions"} a class="row-link" href="/history" {"Open history"} }
+            div class="table-scroll" {
+                table class="data-table" {
+                    thead { tr { @for title in ["Started (UTC)","User","Title","Client","Device","Playback","Resolution","Watched","Progress","Source"] {th {(title)}} } }
+                    tbody {
+                        @for session in &data.recent_sessions {
+                            tr {
+                                td {(session.started_at.format("%b %d %H:%M"))}
+                                td { a class="row-link" href=(format!("/users/{}?range={}",url_enc(&session.user_id),data.range.code())) {(session.username)} }
+                                td {
+                                    @let name=session.series_name.as_deref().unwrap_or(&session.item_name);
+                                    a class="row-link" href=(format!("/media?title={}&range={}",url_enc(name),data.range.code())) {
+                                        (name) @if session.series_name.is_some() {" · " (session.item_name)}
+                                    }
+                                }
+                                td {(session.client_name)} td {(session.device_name)} td {(session.play_method.label())}
+                                td {(session.resolution.as_deref().unwrap_or("—"))}
+                                td {(fmt_duration_short(session.duration_secs))} td {(format!("{:.0}%",session.percent_complete))}
+                                td {(session.source_badge())}
+                            }
+                        }
+                    }
+                }
+            }
         }
-
+        section data-widget="database" class="panel" {
+            div class="panel-head" {h2 {"Database"} a class="row-link" href="/import#database" {"Manage database"}}
+            div class="panel-body actions" {
+                span {(fmt_int(health.total_sessions)) " total sessions"}
+                span {(health.active_canonical_users) " users"}
+                span {(health.user_identity_links) " linked accounts"}
+                span {(health.unmatched_imported_users) " unmatched"}
+                span {(health.total_libraries) " libraries"}
+                span {(fmt_bytes(health.file_size_bytes)) " · SQLite " (health.wal_mode)}
+            }
+        }
+        }
     }
 }
 

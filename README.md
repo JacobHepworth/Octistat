@@ -22,9 +22,9 @@ cd Octistat
 docker compose up -d --build
 ```
 
-Open [initial setup](http://localhost:8097/setup). Sign in with a media server administrator account or create a local administrator for offline archives. Use a server address reachable from the container. Inside the container, `localhost` points to Octistat itself.
+Open [initial setup](http://localhost:8097/setup). Copy the one-time setup token from `docker compose logs octistat`, then sign in with a media server administrator account or create a local administrator for offline archives. Use a server address reachable from the container. Inside the container, `localhost` points to Octistat itself.
 
-Compose builds the image locally, publishes port `8097`, and stores `/data/octistat.db` in the `octistat_data` volume. Set `OCTISTAT_PORT` to change the host port. Use `docker compose logs -f octistat` to follow startup and `docker compose down` to stop the service. Keep the named volume when upgrading.
+Compose builds the image locally, publishes port `8097` on `127.0.0.1` only, and stores `/data/octistat.db` in the `octistat_data` volume. Set `OCTISTAT_PORT` to change the host port. Use `docker compose logs -f octistat` to follow startup and `docker compose down` to stop the service. Keep the named volume when upgrading.
 
 ### Local build
 
@@ -35,7 +35,7 @@ cargo build --release --locked
 cargo run --release --locked -- --bind 127.0.0.1:8097
 ```
 
-Open [setup](http://127.0.0.1:8097/setup). The default local database is `octistat.db` in the working directory. Override it with `--db` or `OCTISTAT_DB`. The default bind address without an override is `0.0.0.0:8097`.
+Open [setup](http://127.0.0.1:8097/setup) and enter the one-time setup token printed in the server logs. The default local database is `octistat.db` in the working directory. Override it with `--db` or `OCTISTAT_DB`. The default bind address without an override is `0.0.0.0:8097`.
 
 For a disposable demo, stop any instance using this port and run the following command without server credentials in the environment.
 
@@ -57,6 +57,8 @@ Open [Overview](http://127.0.0.1:8097/). This command disables sign-in for the l
 | Imports & servers | Connect servers, configure viewer access, manage imports, set up webhooks and API keys, and download SQLite snapshots. |
 
 ### Viewing preferences
+
+On **Overview**, select **Customize** to choose from ten activity metrics, toggle stream details and sparklines, or hide and reorder twelve sections. **Show all** restores every field, **Compact** keeps the essentials, and **Reset to defaults** restores the original layout. Select **Save layout** to remember your choices in this browser across date ranges. People sharing a browser profile on the same site share this layout. Only layout settings are saved in browser storage.
 
 Overview and individual timelines rank genres and media categories by watch time in the selected period. Each session contributes its full duration to one media category. Genres share that time equally. A 60-minute movie tagged Drama and Mystery contributes 30 minutes to each genre.
 
@@ -105,7 +107,7 @@ For interactive setup, leaving the API key blank lets Octistat reuse or create a
 
 ### Checking capture
 
-`GET /api/v1/health` reports process and database health separately from `recording`. A recorder is active when the supervisor heartbeat is at most 30 seconds old and at least one enabled server has polled successfully with no current error. A server awaiting its first poll counts only toward `enabled_servers`. Zero active streams can mean nobody is watching. Check `errored_servers` for partial outages and open **Imports & servers** for details.
+Unauthenticated `GET /api/v1/health` returns only `status` and `setup_required`. An administrator session or `X-Octistat-Key` receives process and database health separately from `recording`. A recorder is active when the supervisor heartbeat is at most 30 seconds old and at least one enabled server has polled successfully with no current error. A server awaiting its first poll counts only toward `enabled_servers`. Zero active streams can mean nobody is watching. Check `errored_servers` for partial outages and open **Imports & servers** for details.
 
 Octistat checkpoints live playback to SQLite on each poll, updates history during playback, and flushes checkpoints on Ctrl+C or SIGTERM. Keep the `/data` volume across container replacements.
 
@@ -113,7 +115,9 @@ Octistat checkpoints live playback to SQLite on each poll, updates history durin
 
 - Download a SQLite snapshot under **Imports & servers → Database** for a complete backup. Treat snapshots, server keys, webhook URLs, user history, and exports as private.
 - History CSV and JSON exports contain up to 5,000 sessions independent of page filters. JSON includes users and account links. Keep a database snapshot for recovery.
-- Keep the dashboard on a trusted network and complete setup before making it accessible. Sign in at `/login`. Administrators can enable personal timeline access for viewers. Automation can use `X-Octistat-Key`.
+- Complete setup on a trusted network before making the dashboard reachable. Setup requires the one-time token from the server logs. Local administrator passwords must be at least 12 characters.
+- Sign in at `/login`. Failed sign-in attempts are rate-limited. Viewer timeline login stays off until an administrator enables it. Automation can use `X-Octistat-Key`.
+- Put HTTPS in front of any public URL. Set `OCTISTAT_TRUST_PROXY=1` when a reverse proxy supplies `X-Forwarded-Proto` and `X-Forwarded-For`. Set `OCTISTAT_SECURE_COOKIES=1` to always mark the session cookie `Secure`. Do not publish raw port `8097` to the internet, and never set `OCTISTAT_NO_AUTH` on a reachable instance.
 
 ## Development
 

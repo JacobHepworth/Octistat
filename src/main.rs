@@ -9,6 +9,7 @@ use octistat::{
     demo::seed_demo_data,
     importer::{ImportOptions, import_file},
     models::{MediaServer, ServerKind},
+    security::{CookieSecureMode, env_flag, generate_setup_token},
     sync::TelemetryEngine,
     web::{AppState, build_router},
 };
@@ -207,25 +208,36 @@ async fn run_server(db: Database, bind: &str, seed_demo: bool, require_auth: boo
     }
 
     let setup_needed = require_auth && !db.has_admin_account()?;
-    if setup_needed {
+    let setup_token = if setup_needed {
+        let token = generate_setup_token();
         info!("Fresh installation detected — initial administrator setup awaits at /setup");
-    }
+        info!("One-time setup token: {token}");
+        info!("Open /setup and enter this token. It is required until setup completes.");
+        Some(token.into())
+    } else {
+        None
+    };
 
-    let app = build_router(AppState {
-        db,
-        engine: engine.clone(),
-        require_auth,
-    });
+    let mut state = AppState::new(db, engine.clone(), require_auth);
+    state.setup_token = setup_token;
+    state.trust_proxy = env_flag("OCTISTAT_TRUST_PROXY");
+    state.cookie_secure =
+        CookieSecureMode::from_env(std::env::var("OCTISTAT_SECURE_COOKIES").ok().as_deref());
+
+    let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let recorder = engine.clone().spawn_background_loop();
     let shutdown = engine.clone();
     info!("Octistat dashboard listening on http://{bind}");
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            shutdown.request_shutdown();
-        })
-        .await;
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        shutdown.request_shutdown();
+    })
+    .await;
     engine.request_shutdown();
     let stopped = recorder.await;
     engine.flush_for_shutdown().await;

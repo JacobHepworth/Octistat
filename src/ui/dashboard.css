@@ -710,3 +710,37 @@ h3 {font-size:14px; font-weight:600; margin:0 0 8px}
 .brand {padding-inline:6px}
 input[type=checkbox] { flex:none; width:16px; height:16px; accent-color:var(--accent) }
 @media(max-width:899px) {.brand {padding-inline:0}}
+
+/* Overview and its layout editor */
+#home-panels {display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.summary-head {padding:14px 20px;border-bottom:1px solid var(--line)}
+.metrics {display:flex;flex-wrap:wrap;padding:0;background:var(--line);gap:1px}
+.metrics>div {flex:1 0 calc(25% - 1px);background:var(--panel);border:0;padding:14px 18px;min-width:0}
+.metrics dd,.stream-info {display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px}
+.metrics dd {justify-content:space-between;overflow-wrap:anywhere}
+.metrics svg {display:block}
+.stream-info {grid-column:1/-1;color:var(--sub);font-size:12px;overflow-wrap:anywhere}
+.stream[open] .stream-info {display:none}
+#home-settings {width:min(580px,96vw);padding:0;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:10px}
+#home-settings::backdrop {background:#050709aa}
+#home-settings form {display:flex;flex-direction:column;max-height:88dvh}
+#home-settings .panel-head {flex:none;justify-content:space-between}
+#home-settings .panel-head:last-child {border-top:1px solid var(--line);border-bottom:0}
+#settings-error {color:var(--rose);flex:1}
+.settings-body {overflow:auto;overscroll-behavior:contain;padding:16px 18px}
+.settings-body .actions {margin-top:12px;gap:6px}
+.settings-body h3 {margin:20px 0 6px;font-size:14px;color:var(--accent)}
+.options {display:grid;grid-template-columns:repeat(auto-fit,minmax(156px,1fr))}
+.settings-body label {display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-height:36px}
+.settings-body input {accent-color:var(--accent);width:16px;height:16px;margin:0;flex:none}
+#section-options>div {display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--line)}
+#section-options .btn {font-size:18px}
+#section-options>div:first-child button:first-of-type,
+#section-options>div:last-child button:last-of-type {visibility:hidden}
+@media(max-width:760px){
+  .metrics>div {flex-basis:calc(50% - 1px);padding:12px}
+  .metrics dd {font-size:20px;line-height:26px}
+  .settings-body label {min-height:44px}
+  .settings-body {padding:12px}
+  .topbar-controls {gap:8px}
+}

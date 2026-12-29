@@ -592,11 +592,7 @@ async fn test_in_process_mock_ferrofin_sync_and_dashboard_routes() {
     let seeded = seed_demo_data(&db, Some(&engine)).unwrap();
     assert!(seeded > 50);
 
-    let app = build_router(AppState {
-        db: db.clone(),
-        engine: engine.clone(),
-        require_auth: false,
-    });
+    let app = build_router(AppState::new(db.clone(), engine.clone(), false));
 
     for (uri, expected_marker) in [
         ("/?range=30d", "calendar-svg"),
@@ -623,6 +619,17 @@ async fn test_in_process_mock_ferrofin_sync_and_dashboard_routes() {
             .await
             .unwrap();
         let body_txt = String::from_utf8_lossy(&body_bytes);
+        if uri == "/?range=30d" {
+            assert_eq!(body_txt.matches("data-widget=\"").count(), 12);
+            assert_eq!(body_txt.matches("data-metric=\"").count(), 10);
+            for marker in [
+                "id=\"customize\"",
+                "id=\"home-settings\"",
+                "octistat.overview.v1",
+            ] {
+                assert!(body_txt.contains(marker), "Missing {marker}");
+            }
+        }
         assert!(
             body_txt.contains(expected_marker),
             "Route {uri} did not contain expected marker '{expected_marker}'"
@@ -652,11 +659,7 @@ async fn test_in_process_mock_ferrofin_sync_and_dashboard_routes() {
         )
         .unwrap();
 
-    let authed_app = build_router(AppState {
-        db: db.clone(),
-        engine: engine.clone(),
-        require_auth: true,
-    });
+    let authed_app = build_router(AppState::new(db.clone(), engine.clone(), true));
 
     // Viewer accessing `/` redirects straight to their own `/users/demo%3Ausr_elena` timeline
     let v_root = authed_app
@@ -735,11 +738,7 @@ pg_act_1\tu_pg_01\tjacob\tmov_1\tOppenheimer\t10500\t2026-12-22 20:00:00+00\tSwi
     assert_eq!(rep.users_imported, 1);
 
     // Test First-Run Setup Gate (`require_auth: true`)!
-    let app = build_router(AppState {
-        db: db.clone(),
-        engine,
-        require_auth: true,
-    });
+    let app = build_router(AppState::new(db.clone(), engine, true));
 
     // 1. `/api/v1/health` must be 200 OK and report `"setup_required":true` BEFORE setup!
     let health_resp = app
@@ -758,6 +757,8 @@ pg_act_1\tu_pg_01\tjacob\tmov_1\tOppenheimer\t10500\t2026-12-22 20:00:00+00\tSwi
         .unwrap();
     let h_json: serde_json::Value = serde_json::from_slice(&h_body).unwrap();
     assert_eq!(h_json["setup_required"], serde_json::Value::Bool(true));
+    assert!(h_json.get("database").is_none());
+    assert!(h_json.get("recording").is_none());
 
     // 2. Unconfigured `GET /` must redirect to `/setup`!
     let root_resp = app
@@ -918,11 +919,7 @@ impl Recorder {
     }
 
     fn app(&self) -> Router {
-        build_router(AppState {
-            db: self.db.clone(),
-            engine: self.engine.clone(),
-            require_auth: false,
-        })
+        build_router(AppState::new(self.db.clone(), self.engine.clone(), false))
     }
 }
 
@@ -1224,11 +1221,11 @@ async fn setup_provisions_and_admin_login_reuses_verified_key_or_falls_back() {
         }
         let url = serve_mock(router).await;
         let db = Database::open_in_memory().unwrap();
-        let app = build_router(AppState {
-            engine: TelemetryEngine::new(db.clone()),
-            db: db.clone(),
-            require_auth: true,
-        });
+        let app = build_router(AppState::new(
+            db.clone(),
+            TelemetryEngine::new(db.clone()),
+            true,
+        ));
         let setup = format!("server_url={url}&username=admin&password=pw&api_key=%20");
         assert!(
             submit(&app, "/setup/media-server", &setup)
@@ -1353,4 +1350,167 @@ async fn supervisor_reports_health_and_shutdown_closes_event_streams() {
         .unwrap()
         .unwrap();
     assert_eq!(get_health(&app).await["recording"]["loop_alive"], false);
+}
+
+#[tokio::test]
+async fn public_health_hides_details_until_authenticated() {
+    let db = Database::open_in_memory().unwrap();
+    let session = db.create_initial_admin("admin", "StrongPass123!").unwrap();
+    let app = build_router(AppState::new(db.clone(), TelemetryEngine::new(db), true));
+
+    let public = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(public.status(), StatusCode::OK);
+    assert_eq!(public.headers().get("x-frame-options").unwrap(), "DENY");
+    let public_json: Value =
+        serde_json::from_slice(&to_bytes(public.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(public_json["status"], "ok");
+    assert!(public_json.get("database").is_none());
+
+    let authed = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .header("cookie", format!("octistat_session={session}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let authed_json: Value =
+        serde_json::from_slice(&to_bytes(authed.into_body(), 65536).await.unwrap()).unwrap();
+    assert!(authed_json["database"].is_object());
+}
+
+#[tokio::test]
+async fn setup_requires_token_and_rejects_metadata_urls() {
+    let db = Database::open_in_memory().unwrap();
+    let mut state = AppState::new(db.clone(), TelemetryEngine::new(db.clone()), true);
+    state.setup_token = Some("ocssetup_testtoken".into());
+    let app = build_router(state);
+
+    let locked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/setup")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let locked_html =
+        String::from_utf8(to_bytes(locked.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    assert!(locked_html.contains("setup token"));
+    assert!(!locked_html.contains("Connect server"));
+
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::post("/setup")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "username=admin&password=StrongPass123!&confirm_password=StrongPass123!",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::SEE_OTHER);
+    assert!(!db.has_admin_account().unwrap());
+
+    let metadata = app
+        .clone()
+        .oneshot(
+            Request::post("/setup/media-server")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "setup_token=ocssetup_testtoken&server_url=http://169.254.169.254/&username=admin&password=pw",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata.status(), StatusCode::SEE_OTHER);
+    assert!(
+        metadata.headers()["location"]
+            .to_str()
+            .unwrap()
+            .contains("not%20allowed")
+    );
+
+    let accepted = app
+        .oneshot(
+            Request::builder()
+                .uri("/setup?token=ocssetup_testtoken")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let accepted_html = String::from_utf8(
+        to_bytes(accepted.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(accepted_html.contains("Connect server"));
+}
+
+#[tokio::test]
+async fn login_locks_out_after_repeated_failures() {
+    let db = Database::open_in_memory().unwrap();
+    db.create_initial_admin("admin", "StrongPass123!").unwrap();
+    let app = build_router(AppState::new(db.clone(), TelemetryEngine::new(db), true));
+
+    for _ in 0..5 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("username=admin&password=wrong-password"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+
+    let locked = app
+        .clone()
+        .oneshot(
+            Request::post("/login")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("username=admin&password=StrongPass123!"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let login_page = app
+        .oneshot(
+            Request::builder()
+                .uri("/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        login_page
+            .headers()
+            .get("content-security-policy")
+            .is_some()
+    );
 }

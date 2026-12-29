@@ -62,8 +62,11 @@ pub struct ApiTokenRecord {
 }
 
 pub fn hash_password(plain: &str) -> Result<String> {
-    if plain.len() < 6 {
-        bail!("Password must be at least 6 characters");
+    if plain.len() < crate::security::MIN_PASSWORD_LEN {
+        bail!(
+            "Password must be at least {} characters",
+            crate::security::MIN_PASSWORD_LEN
+        );
     }
     let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
@@ -326,7 +329,7 @@ impl Database {
     }
 
     pub fn allow_viewer_login(&self) -> Result<bool> {
-        self.get_setting_bool(SETTING_ALLOW_VIEWER_LOGIN, true)
+        self.get_setting_bool(SETTING_ALLOW_VIEWER_LOGIN, false)
     }
 
     pub fn set_allow_viewer_login(&self, allow: bool) -> Result<()> {
@@ -417,8 +420,11 @@ pub fn extract_cookie(headers: &HeaderMap, cookie_name: &str) -> Option<String> 
     None
 }
 
-pub fn build_session_cookie(token: &str, max_age_secs: i64) -> String {
-    format!("{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}")
+pub fn build_session_cookie(token: &str, max_age_secs: i64, secure: bool) -> String {
+    let secure_flag = if secure { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax{secure_flag}; Max-Age={max_age_secs}"
+    )
 }
 
 pub async fn auth_gate_middleware(

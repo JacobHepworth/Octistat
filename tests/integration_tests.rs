@@ -626,7 +626,7 @@ async fn test_in_process_mock_ferrofin_sync_and_dashboard_routes() {
             assert_eq!(
                 body_txt.matches("<section data-widget=\"").count()
                     + body_txt.matches("<div data-widget=\"").count(),
-                13
+                14
             );
             assert_eq!(body_txt.matches("data-metric=\"").count(), 10);
             for marker in [
@@ -1792,4 +1792,144 @@ async fn plex_auto_detection_records_live_streams_end_to_end() {
         seen.iter()
             .any(|(uri, ok)| *ok && uri.contains("terminate?sessionId=plexsession&"))
     );
+}
+
+#[tokio::test]
+async fn popular_titles_rank_by_viewers_and_proxy_jellyfin_posters() {
+    const MOVIE: &str = "0123456789abcdef0123456789abcdef";
+    const EPISODE: &str = "11111111111111111111111111111111";
+    const SERIES: &str = "22222222222222222222222222222222";
+    const SEARCHED: &str = "33333333333333333333333333333333";
+    const SVG: &str = "44444444444444444444444444444444";
+    type Params = axum::extract::Query<std::collections::HashMap<String, String>>;
+    let url =
+        serve_mock(
+            Router::new()
+                .route(
+                    "/Items",
+                    get(|query: Params| async move {
+                        let items = match (query.get("Ids"), query.get("SearchTerm")) {
+                            (Some(ids), _) if ids == MOVIE => json!([{"Id": MOVIE}]),
+                            (Some(ids), _) if ids == EPISODE => {
+                                json!([{"Id": EPISODE, "SeriesId": SERIES}])
+                            }
+                            (_, Some(term)) if term == "From Plex" => json!([
+                                {"Id": MOVIE, "Name": "From Plex 2"},
+                                {"Id": SEARCHED, "Name": "from plex"}
+                            ]),
+                            (_, Some(term)) if term == "Vector" => {
+                                json!([{"Id": SVG, "Name": "Vector"}])
+                            }
+                            _ => json!([]),
+                        };
+                        Json(json!({ "Items": items }))
+                    }),
+                )
+                .route(
+                    "/Items/{id}/Images/Primary",
+                    get(
+                        |axum::extract::Path(id): axum::extract::Path<String>,
+                         headers: HeaderMap| async move {
+                            assert_eq!(headers["x-emby-token"], "secret-key");
+                            let kind = if id == SVG {
+                                "image/svg+xml"
+                            } else {
+                                "image/jpeg"
+                            };
+                            ([("content-type", kind)], id)
+                        },
+                    ),
+                ),
+        )
+        .await;
+
+    let db = Database::open_in_memory().unwrap();
+    db.upsert_server(&MediaServer::new(
+        "Main".into(),
+        &url,
+        "secret-key".into(),
+        ServerKind::Jellyfin,
+    ))
+    .unwrap();
+    let start = chrono::Utc::now() - chrono::Duration::hours(3);
+    let add = |id: &str, user: &str, title: &str, item: &str, series: Option<&str>, secs| {
+        let mut s = history_session(id, start);
+        s.user_id = user.into();
+        s.item_name = title.into();
+        s.item_id = item.into();
+        s.duration_secs = secs;
+        if series.is_some() {
+            s.media_type = MediaType::Episode;
+            s.series_name = series.map(Into::into);
+        }
+        assert!(db.insert_playback_session(&s).unwrap());
+    };
+    add("a", "ann", "Long Solo", MOVIE, None, 9_000);
+    add("b", "ann", "From Plex", "plex:7", None, 600);
+    add("c", "bob", "From Plex", "plex:7", None, 600);
+    add("d", "ann", "Vector", "plex:8", None, 60);
+    add("e", "ann", "Pilot", EPISODE, Some("Tom & Co"), 60);
+
+    let stats = db.overview_analytics(TimeRange::All).unwrap();
+    assert_eq!(stats.top_movies[0].title, "Long Solo");
+    let popular: Vec<_> = stats.popular_movies.iter().map(|t| &t.title).collect();
+    assert_eq!(popular, ["From Plex", "Long Solo", "Vector"]);
+    assert_eq!(stats.popular_series[0].title, "Tom & Co");
+
+    let app = build_router(AppState::new(
+        db.clone(),
+        TelemetryEngine::new(db.clone()),
+        false,
+    ));
+    let page = get_text(&app, "/?range=all").await;
+    assert!(page.contains("/api/v1/poster?kind=series&amp;title=Tom%20%26%20Co"));
+    assert!(!page.contains("secret-key"));
+
+    // Direct ID, episode to series, and name search for history without a Jellyfin ID.
+    for (query, expected) in [
+        ("kind=movie&title=Long%20Solo", MOVIE),
+        ("kind=series&title=Tom%20%26%20Co", SERIES),
+        ("kind=movie&title=From%20Plex", SEARCHED),
+    ] {
+        assert_eq!(
+            get_text(&app, &format!("/api/v1/poster?{query}")).await,
+            expected
+        );
+    }
+    for (query, expected) in [
+        ("kind=movie&title=Vector", StatusCode::NOT_FOUND),
+        ("kind=movie&title=Never%20Watched", StatusCode::NOT_FOUND),
+        ("kind=other&title=Vector", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _, _) = get_as(&app, "", &format!("/api/v1/poster?{query}")).await;
+        assert_eq!(status, expected, "{query}");
+    }
+}
+
+/// Returns status, redirect target and body.
+async fn get_as(app: &Router, cookie: &str, uri: &str) -> (StatusCode, String, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .map(|v| v.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    let bytes = to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        location,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }

@@ -673,6 +673,11 @@ pub struct OverviewAnalytics {
     pub activity_by_month: bool,
     #[serde(default)]
     pub user_genres: Vec<UserGenreMix>,
+    /// Ranked by viewers, unlike `top_movies` and `top_series`, which rank by watch time.
+    #[serde(default)]
+    pub popular_movies: Vec<TopTitleStat>,
+    #[serde(default)]
+    pub popular_series: Vec<TopTitleStat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -50,6 +50,14 @@
   let current = defaults;
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey));
+    // Show sections added since this layout was saved, next to their default neighbor.
+    if (Array.isArray(saved?.order) && Array.isArray(saved.sections)) {
+      all.order.forEach((id, index) => {
+        if (saved.order.includes(id)) return;
+        saved.order.splice(saved.order.indexOf(all.order[index - 1]) + 1, 0, id);
+        saved.sections.push(id);
+      });
+    }
     if (valid(saved)) current = saved;
   } catch { /* Storage can be disabled or contain invalid JSON. */ }
   apply(current);

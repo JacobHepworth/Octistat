@@ -27,7 +27,9 @@ use crate::db::Database;
 use crate::db::queries::HistoryFilter;
 use crate::demo::seed_demo_data;
 use crate::importer::{ImportOptions, import_bytes};
-use crate::models::{BatchIdentityChanges, MediaServer, ServerKind, TimeRange, WebhookConfig};
+use crate::models::{
+    BatchIdentityChanges, MediaServer, MediaType, ServerKind, TimeRange, WebhookConfig,
+};
 use crate::security::{
     CookieSecureMode, LoginGuard, apply_security_headers, client_key, connect_addr,
     cookie_should_be_secure, request_is_https, setup_token_matches, validate_outbound_http_url,
@@ -111,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/stats", get(api_overview_stats))
         .route("/api/v1/telemetry", get(api_telemetry_stats))
         .route("/api/v1/media", get(api_media_dossier))
+        .route("/api/v1/poster", get(api_poster))
         .route("/api/v1/active", get(api_active_streams))
         .route("/api/v1/users", get(api_users_list))
         .route("/api/v1/users/patchbay", get(api_users_patchbay))
@@ -1001,6 +1004,34 @@ async fn api_media_dossier(
         )
             .into_response()),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct PosterQuery {
+    kind: String,
+    title: String,
+}
+
+async fn api_poster(
+    State(state): State<AppState>,
+    Query(q): Query<PosterQuery>,
+) -> Result<Response, AppError> {
+    let media_type = match q.kind.as_str() {
+        "movie" => MediaType::Movie,
+        "series" => MediaType::Episode,
+        _ => return Ok(StatusCode::BAD_REQUEST.into_response()),
+    };
+    Ok(match state.engine.poster(media_type, &q.title).await? {
+        Some(poster) => (
+            [
+                (header::CONTENT_TYPE, poster.content_type),
+                (header::CACHE_CONTROL, "private, max-age=86400"),
+            ],
+            poster.bytes,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response(),
+    })
 }
 
 async fn api_active_streams(

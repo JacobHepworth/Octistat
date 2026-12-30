@@ -24,6 +24,9 @@ use crate::models::{
 };
 
 mod plex;
+mod posters;
+
+pub use posters::Poster;
 
 /// After 15 minutes of continuous server outage, finalize any lingering live streams
 /// so ghost "LIVE" badges do not remain stuck indefinitely.
@@ -44,6 +47,7 @@ pub struct TelemetryEngine {
     shutdown: watch::Sender<bool>,
     last_heartbeat_epoch: Arc<AtomicI64>,
     syncing_metadata: Arc<Mutex<HashSet<String>>>,
+    posters: Arc<Mutex<posters::PosterCache>>,
 }
 
 struct SessionTracker {
@@ -236,6 +240,7 @@ impl TelemetryEngine {
             shutdown: watch::Sender::new(false),
             last_heartbeat_epoch: Arc::new(AtomicI64::new(0)),
             syncing_metadata: Arc::new(Mutex::new(HashSet::new())),
+            posters: Arc::default(),
         }
     }
 

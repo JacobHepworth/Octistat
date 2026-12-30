@@ -5,7 +5,10 @@ use crate::charts::{
     render_concurrency_bandwidth_chart, render_donut_chart, render_horizontal_bars,
     render_polar_clock_24h, render_sparkline, render_weekday_hour_heatmap,
 };
-use crate::models::{ActiveStream, MediaType, OverviewAnalytics, PlayMethod, is_plex_product};
+use crate::models::{
+    ActiveStream, MediaType, OverviewAnalytics, PlayMethod, TimeRange, TopTitleStat,
+    is_plex_product,
+};
 use crate::ui::layout::{fmt_bytes, fmt_int};
 
 fn stream(s: &ActiveStream) -> Markup {
@@ -192,6 +195,48 @@ fn render_user_genre_pies(data: &OverviewAnalytics) -> Markup {
     }
 }
 
+fn poster_row(heading: &str, kind: &str, titles: &[TopTitleStat], range: TimeRange) -> Markup {
+    html! {
+        div class="panel" {
+            div class="panel-head" { h2 class="panel-title" { (heading) } }
+            div class="panel-body" {
+                @if titles.is_empty() {
+                    p class="sub" { "Nothing watched in this period." }
+                } @else {
+                    ol class="posters" {
+                        @for t in titles {
+                            li {
+                                a href=(format!("/media?title={}&range={}", url_enc(&t.title), range.code())) {
+                                    // The title shows through until the poster loads, or if there is none.
+                                    span class="poster" {
+                                        span aria-hidden="true" { (t.title) }
+                                        img src=(format!("/api/v1/poster?kind={kind}&title={}", url_enc(&t.title)))
+                                            alt="" loading="lazy" decoding="async" onerror="this.remove()";
+                                    }
+                                    b title=(t.title) { (t.title) }
+                                }
+                                small {
+                                    (t.unique_users) (if t.unique_users == 1 { " viewer" } else { " viewers" })
+                                    " · " (fmt_int(t.play_count)) (if t.play_count == 1 { " play" } else { " plays" })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_popular(data: &OverviewAnalytics) -> Markup {
+    html! {
+        section data-widget="popular" data-name="Popular movies and TV" class="popular" {
+            (poster_row("Popular movies", "movie", &data.popular_movies, data.range))
+            (poster_row("Popular TV", "series", &data.popular_series, data.range))
+        }
+    }
+}
+
 pub fn render_overview(
     data: &OverviewAnalytics,
     active_streams: &[ActiveStream],
@@ -278,6 +323,7 @@ pub fn render_overview(
             }
         }
         section data-widget="daily" data-name="Daily chart" class="panel" {(daily(data))}
+        (render_popular(data))
         section data-widget="network" class="panel" {
                 div class="panel-head" {h2 {"Network load"} span class="sub" {"Peak streams · " (data.peak_concurrent_streams) "  /  Peak bandwidth · " (format!("{:.1} Mbps",data.peak_bandwidth_mbps))}}
                 div class="panel-body" {

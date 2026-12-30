@@ -737,6 +737,16 @@ input[type=checkbox] { flex:none; width:16px; height:16px; accent-color:var(--ac
 #section-options .btn {font-size:18px}
 #section-options>div:first-child button:first-of-type,
 #section-options>div:last-child button:last-of-type {visibility:hidden}
+.popular {display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
+.posters {display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:16px;margin:0;padding:0;list-style:none}
+.posters li {min-width:0}
+.posters a {display:block;color:inherit;text-decoration:none}
+.posters b {display:block;margin-top:8px;font-size:13px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.posters a:hover b {color:var(--accent)}
+.poster {position:relative;display:grid;place-items:center;aspect-ratio:2/3;padding:10px;overflow:hidden;border:1px solid var(--line);border-radius:6px;background:var(--bg-panel-alt);color:var(--sub);font-size:13px;text-align:center;overflow-wrap:anywhere}
+.poster img {position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+@media(max-width:1180px) {.posters {grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:760px) {.posters {grid-template-columns:none;grid-auto-flow:column;grid-auto-columns:120px;overflow-x:auto;gap:12px;padding-bottom:12px}}
 .genre-pies {display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px}
 .genre-pie {min-width:0}
 .genre-pie h3 {margin:0 0 10px;font-size:14px}

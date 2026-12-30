@@ -91,6 +91,8 @@ The denominator is **all watch time**. A coverage indicator shows how much has g
 
 The same breakdown is available as `preferences` on `GET /api/v1/stats?range=30d` and `GET /api/v1/users/{id}?range=30d`. It includes `total_secs`, `tagged_secs`, and ranked `genres` and `categories` with seconds and percentages.
 
+**Popular movies and TV** ranks titles by number of viewers, then plays, in the selected period. Posters come from your connected Jellyfin or Ferrofin servers through Octistat, so your browser never contacts the media server or sees its API key. Titles imported from Plex or Tautulli get a poster when a connected Jellyfin or Ferrofin library has the same title. Anything else shows its name instead.
+
 Time ranges use rolling windows. Daily charts use UTC dates and can omit a partial day at the start of a window. Historical archives use their latest recorded activity as the reference when the last session is over 36 hours old.
 
 ## Import history

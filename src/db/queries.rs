@@ -189,7 +189,11 @@ impl Database {
         });
         let sources_breakdown = build_top_breakdown(&sessions, 6, |s| s.source_badge().to_string());
 
-        let (top_movies, top_series) = build_top_titles(&sessions, 8);
+        let (mut top_movies, mut top_series) = build_top_titles(&sessions, usize::MAX);
+        let popular_movies = most_popular(&top_movies, 8);
+        let popular_series = most_popular(&top_series, 8);
+        top_movies.truncate(8);
+        top_series.truncate(8);
         let mut top_users = self.user_directory(range)?;
         top_users.truncate(10);
 
@@ -246,6 +250,8 @@ impl Database {
             recent_sessions,
             activity_by_month,
             user_genres,
+            popular_movies,
+            popular_series,
         })
     }
 
@@ -1024,6 +1030,30 @@ impl Database {
         })
     }
 
+    /// Recent item IDs recorded for a movie or series title, or `None` if nobody watched it.
+    pub(crate) fn watched_item_ids(
+        &self,
+        media_type: MediaType,
+        title: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let title_column = if media_type == MediaType::Episode {
+            "COALESCE(NULLIF(TRIM(series_name), ''), item_name)"
+        } else {
+            "item_name"
+        };
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT item_id FROM playback_sessions
+                 WHERE media_type = ?1 AND is_demo = 0 AND TRIM({title_column}) = TRIM(?2) COLLATE NOCASE
+                 GROUP BY item_id ORDER BY MAX(started_epoch) DESC LIMIT 20"
+            ))?;
+            let ids = stmt
+                .query_map(params![media_type.as_str(), title], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok((!ids.is_empty()).then_some(ids))
+        })
+    }
+
     fn load_sessions_since(
         &self,
         start_epoch: i64,
@@ -1548,6 +1578,18 @@ fn build_top_titles(
     };
 
     (finalize(movies), finalize(series))
+}
+
+/// Ranks titles by how many people watched them, then by plays and watch time.
+fn most_popular(titles: &[TopTitleStat], limit: usize) -> Vec<TopTitleStat> {
+    let mut list = titles.to_vec();
+    list.sort_by(|a, b| {
+        (b.unique_users, b.play_count, b.total_duration_secs)
+            .cmp(&(a.unique_users, a.play_count, a.total_duration_secs))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    list.truncate(limit);
+    list
 }
 
 #[allow(clippy::too_many_arguments)]

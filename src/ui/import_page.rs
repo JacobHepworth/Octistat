@@ -16,6 +16,7 @@ pub fn render_import_and_settings_page(
     webhooks: &[WebhookConfig],
     api_tokens: &[ApiTokenRecord],
     allow_viewer_login: bool,
+    overlong_sessions: usize,
 ) -> Markup {
     html! {
         nav class="tabs" aria-label="Administration" {
@@ -324,6 +325,14 @@ pub fn render_import_and_settings_page(
                         button type="submit" class="btn btn-sm" { "Optimize database" }
                     }
                     a href="/api/v1/export/octistat.db" class="btn btn-sm" { "SQLite .db Snapshot" }
+                    @if overlong_sessions > 0 {
+                        form method="post" action="/api/v1/db/repair-sessions"
+                            data-confirm=(format!("Shorten {overlong_sessions} imported sessions to their title's length? This can't be undone, so download a snapshot first.")) {
+                            button type="submit" class="btn btn-sm" title="Imported sessions that run more than an hour past their title's length" {
+                                "Repair " (overlong_sessions) " overlong sessions"
+                            }
+                        }
+                    }
                     a href="/api/v1/export/history.json" class="btn btn-sm" { "Backup JSON" }
                     @if health.demo_sessions == 0 {
                         form method="post" action="/api/v1/demo/seed" {
@@ -359,7 +368,7 @@ pub fn render_import_and_settings_page(
                                 "Choose files or drop backups here"
                             }
                             div style="font-size:12px; color:var(--text-muted); max-width:560px;" {
-                                "You can pick files from different folders one at a time or drop multiple at once. Supported: .json · .jsonl · pg_dump .sql · .bac · tautulli.db · .db.zip · .csv · .tsv"
+                                "You can pick files from different folders one at a time or drop multiple at once. Supported: .json · .jsonl · pg_dump .sql · .bac · tautulli.db · Plex library .db · .db.zip · .csv · .tsv"
                             }
                             div id="selected-file-label" class="mono" style="font-size:12px; color:var(--emerald); margin-top:4px;" {
                                 "No files queued yet"
@@ -423,7 +432,15 @@ pub fn render_import_and_settings_page(
                                         td class="mono" style="color:var(--text-muted);" {
                                             (job.imported_at.format("%Y-%m-%d %H:%M:%S"))
                                         }
-                                        td class="mono" { strong { (job.filename) } }
+                                        td class="mono" {
+                                            strong { (job.filename) }
+                                            @if !job.warnings.is_empty() {
+                                                details {
+                                                    summary { "Notes" }
+                                                    @for note in &job.warnings { div { (note) } }
+                                                }
+                                            }
+                                        }
                                         td { span class="pill pill-cyan" { (job.detected_format) } }
                                         td class="mono" style="color:var(--emerald);" { strong { "+" (fmt_int(job.sessions_imported as i64)) } }
                                         td class="mono" style="color:var(--text-dim);" { (fmt_int(job.sessions_skipped_duplicate as i64)) }

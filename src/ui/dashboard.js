@@ -25,12 +25,12 @@
   const tip = document.getElementById('hud-tooltip');
   if (tip) {
     // One tab stop per chart. Arrow keys step through the values in time order.
-    document.querySelectorAll('.chart-svg, .polar-svg, .donut-svg').forEach(chart => {
+    document.querySelectorAll('.chart-svg, .polar-svg, .donut-svg, .plot').forEach(chart => {
       const marks = [...chart.querySelectorAll('[data-tip]')];
       if (!marks.length) return;
       chart.setAttribute('role','group');
-      chart.setAttribute('aria-label','Chart. Use arrow keys to inspect values.');
-      marks[0].setAttribute('tabindex','0');
+      chart.setAttribute('aria-label','Chart. Use arrow keys to inspect values.' + (chart.querySelector('a[data-tip]') ? ' Press Enter to open a datapoint.' : ''));
+      marks.forEach((mark,i) => mark.setAttribute('tabindex',i ? '-1' : '0'));
       marks.forEach(mark => mark.setAttribute('aria-label',mark.dataset.tip));
       chart.addEventListener('keydown', event => {
         if (event.key === 'Escape') { tip.hidden = true; return; }
@@ -527,6 +527,16 @@
   const live = document.querySelector('[data-widget="live"]');
   if (live) {
     let busy = false;
+    // Replacing a field mid-composition would cancel IME input.
+    let composing = false;
+    document.addEventListener('compositionstart', () => { composing = true; });
+    document.addEventListener('compositionend', () => { composing = false; });
+    // Message forms belong to a playback session, which can outlive the current item.
+    const messageForms = root => new Map(
+      [...root.querySelectorAll('form[action="/api/v1/streams/message"]')].map(form => [
+        JSON.stringify([form.elements.server_id.value, form.elements.session_id.value]), form
+      ])
+    );
     const refreshLive = async () => {
       if (busy || document.hidden) return;
       busy = true;
@@ -542,16 +552,34 @@
         const next = wrap.querySelector('[data-widget="live"]');
         const current = document.querySelector('#home-panels [data-widget="live"]')
           || document.querySelector('[data-widget="live"]');
-        if (!next || !current) return;
+        if (!next || !current || composing) return;
         const open = new Set([...current.querySelectorAll('details.stream[open]')].map(node => node.dataset.session));
+        // Carry message forms over so typed text, focus and the caret survive.
+        const focused = document.activeElement;
+        const caret = focused && focused.matches('input[name="text"]')
+          ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+        const oldForms = messageForms(current);
+        const keepOpen = [];
+        messageForms(next).forEach((form, key) => {
+          const old = oldForms.get(key);
+          if (!old) return;
+          if (old.elements.text.value || old.contains(focused)) {
+            if (old.closest('details.stream').open) keepOpen.push(form.closest('details.stream'));
+          }
+          form.replaceWith(old);
+        });
         current.replaceWith(next);
         document.querySelectorAll('[data-widget="live"]').forEach(node => {
           if (node !== next) node.remove();
         });
         next.querySelectorAll('details.stream').forEach(node => {
-          if (open.has(node.dataset.session)) node.open = true;
+          if (open.has(node.dataset.session) || keepOpen.includes(node)) node.open = true;
         });
         document.dispatchEvent(new Event('octistat:live'));
+        if (focused && focused !== document.activeElement && next.contains(focused)) {
+          focused.focus({ preventScroll: true });
+          if (caret) focused.setSelectionRange(...caret);
+        }
       } catch {
         // Keep the last rendered streams if a refresh fails.
       } finally {

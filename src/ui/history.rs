@@ -11,12 +11,22 @@ pub fn render_history_page(
     total_matching: i64,
     users: &[TrackedUser],
     filter: &HistoryFilter,
+    is_admin_view: bool,
 ) -> Markup {
     let cur_user = filter.user_id.as_deref().unwrap_or("all");
     let cur_mt = filter.media_type.as_deref().unwrap_or("all");
     let cur_pm = filter.play_method.as_deref().unwrap_or("all");
     let cur_src = filter.source.as_deref().unwrap_or("all");
     let cur_q = filter.search.as_deref().unwrap_or("");
+    let cur_date = filter
+        .date
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let cur_month = filter
+        .month
+        .filter(|_| filter.date.is_none())
+        .map(|month| month.format("%Y-%m").to_string())
+        .unwrap_or_default();
 
     let page_size = filter.limit.max(1);
     let cur_page = (filter.offset / page_size) + 1;
@@ -24,7 +34,7 @@ pub fn render_history_page(
     let cur_range = filter.range.map(|range| range.code()).unwrap_or("all");
 
     let build_page_url = |new_offset: usize| -> String {
-        format!(
+        let mut href = format!(
             "/history?user_id={}&media_type={}&play_method={}&source={}&q={}&range={}&offset={}&limit={}",
             url_enc(cur_user),
             url_enc(cur_mt),
@@ -34,7 +44,26 @@ pub fn render_history_page(
             cur_range,
             new_offset,
             page_size
-        )
+        );
+        if !cur_date.is_empty() {
+            href.push_str("&date=");
+            href.push_str(&cur_date);
+        } else if !cur_month.is_empty() {
+            href.push_str("&month=");
+            href.push_str(&cur_month);
+        }
+        href
+    };
+
+    let period_label = if let Some(date) = filter.date {
+        format!("Sessions that started on {} UTC.", date.format("%Y-%m-%d"))
+    } else if let Some(month) = filter.month.filter(|_| filter.date.is_none()) {
+        format!("Sessions that started in {} UTC.", month.format("%B %Y"))
+    } else if !is_admin_view {
+        "Your own playback. Exports include up to 5,000 unfiltered sessions.".to_string()
+    } else {
+        "Exports include up to 5,000 unfiltered sessions. JSON includes users and account links."
+            .to_string()
     };
 
     html! {
@@ -42,7 +71,7 @@ pub fn render_history_page(
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { (fmt_int(total_matching)) " matching sessions" }
-                    div class="panel-sub" { "Exports include up to 5,000 unfiltered sessions. JSON includes users and account links." }
+                    div class="panel-sub" { (period_label) }
                 }
                 div style="display:flex; gap:8px;" {
                     a class="btn btn-sm" href="/api/v1/export/history.csv" { "Export CSV" }
@@ -52,20 +81,29 @@ pub fn render_history_page(
             div class="panel-body" {
                 form method="get" action="/history" class="history-filters" {
                     input type="hidden" name="range" value=(cur_range);
+                    @if !cur_month.is_empty() {
+                        input type="hidden" name="month" value=(cur_month);
+                    }
                     div class="field" {
-                        label for="history-1" { "Search title, device or user" }
+                        label for="history-1" { (if is_admin_view { "Search title, device or user" } else { "Search title or device" }) }
                         input id="history-1" type="text" name="q" value=(cur_q) placeholder="e.g. Severance, Apple TV, HEVC...";
                     }
-                    details open[(cur_user,cur_mt,cur_pm,cur_src)!=("all","all","all","all")] {
-                        summary {"Filter by viewer, media, method or source"}
+                    div class="field" {
+                        label for="history-date" { "Day (UTC)" }
+                        input id="history-date" type="date" name="date" value=(cur_date);
+                    }
+                    details open[(cur_user,cur_mt,cur_pm,cur_src)!=("all","all","all","all") || !cur_date.is_empty() || !cur_month.is_empty()] {
+                        summary {(if is_admin_view {"Filter by viewer, media, method or source"} else {"Filter by media, method or source"})}
                         div class="form-grid" {
-                            div class="field" {
-                                label for="history-2" { "User" }
-                                select id="history-2" name="user_id" {
-                                    option value="all" selected[cur_user == "all"] { "All Users" }
-                                    @for u in users {
-                                        option value=(u.user_id) selected[cur_user == u.user_id] {
-                                            (u.display_name())
+                            @if is_admin_view {
+                                div class="field" {
+                                    label for="history-2" { "User" }
+                                    select id="history-2" name="user_id" {
+                                        option value="all" selected[cur_user == "all"] { "All Users" }
+                                        @for u in users {
+                                            option value=(u.user_id) selected[cur_user == u.user_id] {
+                                                (u.display_name())
+                                            }
                                         }
                                     }
                                 }
@@ -97,6 +135,7 @@ pub fn render_history_page(
                                     option value="live_plex" selected[cur_src == "live_plex"] { "Plex Live" }
                                     option value="jellystat" selected[cur_src == "jellystat"] { "Jellystat Import" }
                                     option value="tautulli" selected[cur_src == "tautulli"] { "Tautulli / Plex Import" }
+                                    option value="plex_history" selected[cur_src == "plex_history"] { "Plex History (Estimated)" }
                                 }
                             }
                         }

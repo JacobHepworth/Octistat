@@ -85,7 +85,9 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
                 div class="app-grid" {
                     aside class="sidebar" {
                         div class="brand" {
-                            (render_octopus_icon(38)) "Octistat" small class="alpha" title=(env!("CARGO_PKG_VERSION")) {"Alpha"}
+                            a class="brand-home" href="/" aria-label="Octistat home" {
+                                (render_octopus_icon(38)) "Octistat" small class="alpha" {"Alpha"}
+                            }
                             button class="menu" aria-expanded="false" aria-controls="navigation" { "Menu" }
                         }
                         div id="navigation" {
@@ -97,7 +99,7 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
                                         (NavTab::Libraries, "/libraries", "Libraries", r#"<path d="M4 4v16M8 6v14M12 4v16M16 5l5 15"/>"#),
                                         (NavTab::Telemetry, "/telemetry", "Network", r#"<path d="M2 12h5l3-9 4 18 3-9h5"/>"#),
                                         (NavTab::History, "/history", "History", r#"<path d="M3 4v6h6M4 9a9 9 0 1 1 0 7M12 7v5l3 2"/>"#),
-                                        (NavTab::Import, "/import", "Imports & servers", r#"<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h1m-1 11h1"/>"#),
+                                        (NavTab::Import, "/import", "Settings", r#"<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h1m-1 11h1"/>"#),
                                     ] {
                                         @let href = if matches!(tab,NavTab::History|NavTab::Import) {path.to_owned()} else {format!("{path}?range={}",shell.range.code())};
                                         a class="nav-item" href=(href) aria-current=[(tab==shell.active_tab).then_some("page")] {
@@ -106,9 +108,15 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
                                         }
                                     }
                                 }
+                            } @else {
+                                nav class="nav-list" {
+                                    a class="nav-item" href="/" aria-current=[(shell.active_tab==NavTab::Users).then_some("page")] { "My timeline" }
+                                    a class="nav-item" href="/history" aria-current=[(shell.active_tab==NavTab::History).then_some("page")] { "My history" }
+                                }
                             }
                             form method="post" action="/logout" { button class="btn btn-ghost-sm" { "Sign out" } }
                         }
+                        footer { "Octistat • " (env!("CARGO_PKG_VERSION")) }
                     }
 
                     main class="main-pane" {

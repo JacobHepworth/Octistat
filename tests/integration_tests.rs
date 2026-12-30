@@ -1269,6 +1269,70 @@ async fn setup_provisions_and_admin_login_reuses_verified_key_or_falls_back() {
 }
 
 #[tokio::test]
+async fn admin_login_replaces_saved_token_only_when_rejected() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    // Like Jellyfin, each sign-in revokes the token previously issued to this device.
+    let logins = Arc::new(AtomicUsize::new(0));
+    let issued = logins.clone();
+    let current = logins.clone();
+    let router = Router::new()
+        .route(
+            "/Users/AuthenticateByName",
+            post(move || {
+                let n = issued.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    Json(json!({
+                        "User": {"Id":"account","Name":"admin","Policy":{"IsAdministrator":true}},
+                        "AccessToken":format!("session-{n}"),"ServerId":"mock"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/Sessions",
+            get(move |headers: HeaderMap| {
+                let valid = format!("session-{}", current.load(Ordering::SeqCst));
+                async move {
+                    match headers["x-emby-token"].to_str().unwrap() {
+                        "permanent" => StatusCode::OK,
+                        "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+                        token if token == valid => StatusCode::OK,
+                        _ => StatusCode::UNAUTHORIZED,
+                    }
+                }
+            }),
+        );
+    let url = serve_mock(router).await;
+    let db = Database::open_in_memory().unwrap();
+    let app = build_router(AppState::new(
+        db.clone(),
+        TelemetryEngine::new(db.clone()),
+        true,
+    ));
+    let setup = format!("server_url={url}&username=admin&password=pw&api_key=");
+    submit(&app, "/setup/media-server", &setup).await;
+    let mut server = db.list_servers().unwrap().remove(0);
+    assert_eq!(server.api_key, "session-1");
+    assert!(server.last_error.is_none());
+
+    // No poll has failed, but this sign-in revokes the saved token.
+    submit(&app, "/login", "username=admin&password=pw").await;
+    assert_eq!(db.list_servers().unwrap()[0].api_key, "session-2");
+
+    // Working keys and inconclusive responses leave the saved credential alone.
+    for key in ["permanent", "unavailable"] {
+        server.api_key = key.into();
+        db.upsert_server(&server).unwrap();
+        submit(&app, "/login", "username=admin&password=pw").await;
+        assert_eq!(db.list_servers().unwrap()[0].api_key, key);
+    }
+}
+
+#[tokio::test]
 async fn resaving_url_polls_in_place_and_pause_and_delete_finalize_sessions() {
     let rec = Recorder::new(Database::open_in_memory().unwrap()).await;
     let app = rec.app();
@@ -1795,6 +1859,226 @@ async fn plex_auto_detection_records_live_streams_end_to_end() {
 }
 
 #[tokio::test]
+async fn history_day_and_month_links_use_utc_bounds() {
+    let db = Database::open_in_memory().unwrap();
+    let at = |y, m, d, h, min| {
+        chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, y, m, d, h, min, 0).unwrap()
+    };
+    for (key, started) in [
+        ("before", at(2020, 11, 30, 23, 59)),
+        ("first", at(2020, 12, 1, 0, 0)),
+        ("last", at(2020, 12, 31, 23, 59)),
+        ("after", at(2021, 1, 1, 0, 0)),
+        ("recent", chrono::Utc::now() - chrono::Duration::days(1)),
+    ] {
+        db.insert_playback_session(&history_session(key, started))
+            .unwrap();
+    }
+    let engine = TelemetryEngine::new(db.clone());
+    let app = build_router(AppState::new(db, engine, false));
+
+    for (query, expected) in [
+        ("date=2020-12-01", 1),
+        ("date=2020-12-31", 1),
+        ("date=2020-12-02", 0),
+        ("month=2020-12", 2),
+        // A day wins over a month, and either one replaces the rolling range.
+        ("month=2020-12&date=2021-01-01", 1),
+        ("range=7d&date=2020-12-01", 1),
+        ("range=7d&month=2020-12", 2),
+        // An empty or malformed value means no period filter.
+        ("date=", 5),
+        ("date=nonsense&month=2020-13", 5),
+    ] {
+        let page = get_text(&app, &format!("/history?{query}")).await;
+        assert!(
+            page.contains(&format!("{expected} matching sessions")),
+            "unexpected count for {query}"
+        );
+    }
+
+    let paged = get_text(&app, "/history?month=2020-12&limit=10").await;
+    assert!(paged.contains(r#"name="month" value="2020-12""#));
+
+    let overview = get_text(&app, "/?range=all").await;
+    assert!(overview.contains("month=2020-12"));
+    assert!(overview.contains(r#"class="brand-home" href="/""#));
+    assert!(!overview.contains("Imports &amp; servers"));
+    assert!(
+        get_text(&app, "/?range=30d")
+            .await
+            .contains("/history?range=all&amp;date=")
+    );
+}
+
+/// Local midnight on 2022-03-01 for a UTC-7 server, matching how Plex stores daily totals.
+const PLEX_DAY: i64 = 1_646_118_000;
+
+fn plex_library(views: &[(i64, i64, &str, i64)], days: &[(i64, i64, i64, i64)]) -> Vec<u8> {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let conn = Connection::open(file.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE accounts (id INTEGER, name TEXT);
+         CREATE TABLE devices (id INTEGER, name TEXT, platform TEXT);
+         CREATE TABLE metadata_items (id INTEGER, guid TEXT, metadata_type INTEGER, duration INTEGER, library_section_id INTEGER);
+         CREATE TABLE metadata_item_views (id INTEGER, account_id INTEGER, guid TEXT, metadata_type INTEGER,
+             grandparent_title TEXT, parent_index INTEGER, \"index\" INTEGER, title TEXT, viewed_at INTEGER, device_id INTEGER);
+         CREATE TABLE statistics_media (account_id INTEGER, device_id INTEGER, timespan INTEGER, at INTEGER,
+             metadata_type INTEGER, count INTEGER, duration INTEGER);
+         INSERT INTO accounts VALUES (1, 'Owner'), (42, 'Viewer');
+         INSERT INTO devices VALUES (7, 'Living Room', 'Roku');
+         INSERT INTO metadata_items VALUES (100, 'movie-a', 1, 6000000, 1), (101, 'movie-b', 1, 6000000, 1), (102, 'movie-c', 1, 6000000, 1);",
+    )
+    .unwrap();
+    for (n, (account, _, guid, at)) in views.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO metadata_item_views VALUES (?1, ?2, ?3, 1, '', -1, -1, ?3, ?4, 7)",
+            rusqlite::params![n as i64 + 1, account, guid, at],
+        )
+        .unwrap();
+    }
+    for (account, day, count, secs) in days {
+        conn.execute(
+            "INSERT INTO statistics_media VALUES (?1, 7, 3, ?2, 1, ?3, ?4)",
+            rusqlite::params![account, day, count, secs],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    std::fs::read(file.path()).unwrap()
+}
+
+fn plex_sessions(db: &Database) -> Vec<octistat::models::PlaybackSession> {
+    let filter = octistat::db::queries::HistoryFilter {
+        source: Some("plex_history".into()),
+        limit: 100,
+        ..Default::default()
+    };
+    db.query_history(&filter).unwrap().0
+}
+
+#[test]
+fn plex_library_rebuilds_plays_within_daily_totals() {
+    let (h, day) = (3_600, 86_400);
+    let bytes = plex_library(
+        &[
+            // Two films finished on a day with only 100 of their 200 minutes watched.
+            (42, 0, "movie-a", PLEX_DAY + 12 * h),
+            (42, 0, "movie-b", PLEX_DAY + 20 * h),
+            // Finished half an hour after midnight, so Plex counted most of it the day before.
+            (42, 0, "movie-c", PLEX_DAY + 3 * day + h / 2),
+            // No watch time that day.
+            (42, 0, "movie-a", PLEX_DAY + 6 * day),
+            // Marked as watched together.
+            (42, 0, "movie-a", PLEX_DAY + 9 * day + h),
+            (42, 0, "movie-b", PLEX_DAY + 9 * day + h + 5),
+            (42, 0, "movie-c", PLEX_DAY + 9 * day + h + 9),
+            (1, 0, "movie-a", PLEX_DAY + 15 * h),
+        ],
+        &[
+            (42, PLEX_DAY, 2, 6_000),
+            (42, PLEX_DAY + 2 * day, 1, 4_200),
+            (42, PLEX_DAY + 3 * day, 1, 1_800),
+            (42, PLEX_DAY + 9 * day, 3, 9_000),
+            (1, PLEX_DAY, 1, 6_000),
+        ],
+    );
+    let db = Database::open_in_memory().unwrap();
+    let options = ImportOptions::default();
+    let report = import_bytes(&db, "com.plexapp.plugins.library.db", &bytes, &options).unwrap();
+    assert!(report.detected_format.contains("Plex Library"));
+    assert_eq!(report.sessions_imported, 4, "{:?}", report.warnings);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Skipped 3") && w.contains("bulk"))
+    );
+
+    let sessions = plex_sessions(&db);
+    let mut viewer: Vec<_> = sessions
+        .iter()
+        .filter(|s| s.user_id == "tautulli:42")
+        .map(|s| (s.ended_at.timestamp(), s.duration_secs))
+        .collect();
+    viewer.sort_unstable();
+    assert_eq!(
+        viewer,
+        [
+            (PLEX_DAY + 12 * h, 3_000),
+            (PLEX_DAY + 20 * h, 3_000),
+            (PLEX_DAY + 3 * day + h / 2, 6_000),
+        ]
+    );
+    assert!(sessions.iter().all(|s| s.device_name == "Living Room"
+        && s.client_name.contains("estimated")
+        && s.source_badge() == "Plex history (estimated)"));
+
+    let again = import_bytes(&db, "library.db", &bytes, &options).unwrap();
+    assert_eq!(again.sessions_imported, 0);
+    assert_eq!(plex_sessions(&db).len(), 4);
+}
+
+#[test]
+fn plex_library_only_fills_long_gaps_and_keeps_recorded_history() {
+    let (h, day) = (3_600, 86_400);
+    let at = |n: i64| PLEX_DAY + n * day + 12 * h;
+    let bytes = plex_library(
+        &[
+            (1, 0, "movie-a", at(3)),
+            (1, 0, "movie-b", at(40)),
+            (1, 0, "movie-c", at(80)),
+            (1, 0, "movie-a", at(100)),
+        ],
+        &[3, 40, 80, 100].map(|n| (1, PLEX_DAY + n * day, 1, 6_000)),
+    );
+    let db = Database::open_in_memory().unwrap();
+    // The owner is account 1 in Plex but keeps the plex.tv id that Tautulli recorded.
+    let tautulli: Vec<Value> = [0, 10, 75, 90]
+        .iter()
+        .enumerate()
+        .map(|(id, n)| {
+            json!({"id": id, "user_id": 555, "user": "owner", "media_type": "movie",
+                "title": format!("Recorded {id}"), "rating_key": if id == 0 { "100".into() } else { format!("9{id}") },
+                "started": at(*n) - 3_000, "stopped": at(*n), "paused_counter": 0, "duration": 5_400_000})
+        })
+        .collect();
+    let options = ImportOptions::default();
+    import_bytes(
+        &db,
+        "t.json",
+        json!(tautulli).to_string().as_bytes(),
+        &options,
+    )
+    .unwrap();
+
+    let report = import_bytes(&db, "library.db", &bytes, &options).unwrap();
+    // Day 3 and day 80 sit between nearby recordings, and day 100 follows one too closely.
+    let ended: Vec<_> = plex_sessions(&db)
+        .iter()
+        .map(|s| (s.user_id.clone(), s.ended_at.timestamp()))
+        .collect();
+    assert_eq!(ended, [("tautulli:555".to_string(), at(40))]);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Skipped 3") && w.contains("recorded"))
+    );
+
+    let title: String = db
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT title FROM media_items WHERE item_id = 'plex:100'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(title, "Recorded 0");
+}
+
+#[tokio::test]
 async fn popular_titles_rank_by_viewers_and_proxy_jellyfin_posters() {
     const MOVIE: &str = "0123456789abcdef0123456789abcdef";
     const EPISODE: &str = "11111111111111111111111111111111";
@@ -1906,6 +2190,33 @@ async fn popular_titles_rank_by_viewers_and_proxy_jellyfin_posters() {
     }
 }
 
+/// Signs in and returns the redirect target with the session cookie.
+async fn sign_in(app: &Router, username: &str) -> (String, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/login")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("username={username}&password=pw")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default()
+    };
+    let cookie = header("set-cookie");
+    (
+        header("location"),
+        cookie.split(';').next().unwrap().to_owned(),
+    )
+}
+
 /// Returns status, redirect target and body.
 async fn get_as(app: &Router, cookie: &str, uri: &str) -> (StatusCode, String, String) {
     let response = app
@@ -1932,4 +2243,423 @@ async fn get_as(app: &Router, cookie: &str, uri: &str) -> (StatusCode, String, S
         location,
         String::from_utf8_lossy(&bytes).into_owned(),
     )
+}
+
+/// A server where every name can sign in. The user ID is `{name}-id`.
+async fn serve_accounts(admin: &'static str) -> String {
+    serve_mock(
+        Router::new()
+            .route(
+                "/Users/AuthenticateByName",
+                post(move |Json(body): Json<Value>| async move {
+                    let name = body["Username"].as_str().unwrap().to_owned();
+                    Json(json!({
+                        "User": {"Id": format!("{name}-id"), "Name": name,
+                                 "Policy": {"IsAdministrator": name == admin}},
+                        "AccessToken": "session-token", "ServerId": "mock"
+                    }))
+                }),
+            )
+            .route("/Sessions", get(|| async { Json(json!([])) })),
+    )
+    .await
+}
+
+async fn viewer_access_app() -> (Database, Router) {
+    let db = Database::open_in_memory().unwrap();
+    let url = serve_accounts("boss").await;
+    db.upsert_server(&MediaServer::new(
+        "Main".into(),
+        &url,
+        "key".into(),
+        ServerKind::Jellyfin,
+    ))
+    .unwrap();
+    for (name, title) in [("alice", "Alice Film"), ("bob", "Bob Secret")] {
+        let mut s = history_session(name, chrono::Utc::now() - chrono::Duration::hours(3));
+        s.user_id = format!("{name}-id");
+        s.username = name.into();
+        s.item_name = title.into();
+        s.series_name = None;
+        assert!(db.insert_playback_session(&s).unwrap());
+    }
+    let app = build_router(AppState::new(
+        db.clone(),
+        TelemetryEngine::new(db.clone()),
+        true,
+    ));
+    (db, app)
+}
+
+#[tokio::test]
+async fn viewers_see_only_their_own_data_and_admins_see_everything() {
+    let (_db, app) = viewer_access_app().await;
+
+    // On by default, without an administrator enabling it.
+    let (dest, alice) = sign_in(&app, "alice").await;
+    assert_eq!(dest, "/users/alice-id");
+
+    for uri in [
+        "/users/alice-id",
+        "/api/v1/users/alice-id",
+        "/history",
+        "/history?user_id=bob-id",
+        "/history?user_id=all",
+        "/api/v1/export/history.csv",
+        "/api/v1/export/history.json",
+    ] {
+        let (status, _, body) = get_as(&app, &alice, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(body.contains("Alice Film"), "{uri}");
+        assert!(!body.contains("Bob Secret"), "{uri}");
+        assert!(!body.contains("bob-id"), "{uri}");
+    }
+    let (_, _, body) = get_as(&app, &alice, "/history?q=Bob").await;
+    assert!(body.contains("No matching sessions") && !body.contains("Bob Secret"));
+
+    for uri in [
+        "/",
+        "/users",
+        "/users/bob-id",
+        "/libraries",
+        "/telemetry",
+        "/import",
+        "/settings",
+        "/partials/live",
+    ] {
+        let (status, dest, _) = get_as(&app, &alice, uri).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{uri}");
+        assert_eq!(dest, "/users/alice-id", "{uri}");
+    }
+    let (_, dest, _) = get_as(&app, &alice, "/media?title=Bob%20Secret&range=7d").await;
+    assert_eq!(dest, "/history?q=Bob%20Secret&range=7d");
+
+    for uri in [
+        "/api/v1/stats",
+        "/api/v1/telemetry",
+        "/api/v1/media?title=Bob%20Secret",
+        "/api/v1/active",
+        "/api/v1/users",
+        "/api/v1/users/patchbay",
+        "/api/v1/users/bob-id",
+        "/api/v1/export/octistat.db",
+        "/api/v1/export/statfin.db",
+        "/api/v1/events",
+    ] {
+        let (status, _, _) = get_as(&app, &alice, uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+    let (_, _, health) = get_as(&app, &alice, "/api/v1/health").await;
+    assert!(!health.contains("database") && !health.contains("recording"));
+    let write = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/toggle-viewer-login")
+                .header("cookie", &alice)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(write.status(), StatusCode::FORBIDDEN);
+
+    let (dest, boss) = sign_in(&app, "boss").await;
+    assert_eq!(dest, "/");
+    for uri in ["/history", "/api/v1/export/history.json"] {
+        let (_, _, body) = get_as(&app, &boss, uri).await;
+        assert!(body.contains("Alice Film") && body.contains("Bob Secret"));
+    }
+    let (status, _, body) = get_as(&app, &boss, "/users/bob-id").await;
+    assert!(status == StatusCode::OK && body.contains("Bob Secret"));
+}
+
+#[tokio::test]
+async fn viewer_sessions_follow_account_links_and_the_sign_in_setting() {
+    let (db, app) = viewer_access_app().await;
+    let (_, bob) = sign_in(&app, "bob").await;
+    sign_in(&app, "alice").await;
+
+    // Bob is linked to Alice by mistake, signs in again, then the link is removed.
+    db.link_user_identity("bob-id", "alice-id", "manual")
+        .unwrap();
+    let (_, linked) = sign_in(&app, "bob").await;
+    for cookie in [&bob, &linked] {
+        assert_eq!(get_as(&app, cookie, "/").await.1, "/users/alice-id");
+    }
+    db.unlink_user_identity("bob-id").unwrap();
+    for cookie in [&bob, &linked] {
+        assert_eq!(get_as(&app, cookie, "/").await.1, "/users/bob-id");
+        let (_, _, body) = get_as(&app, cookie, "/history").await;
+        assert!(body.contains("Bob Secret") && !body.contains("Alice Film"));
+    }
+
+    // Turning viewer sign-in off also ends open sessions.
+    db.set_allow_viewer_login(false).unwrap();
+    assert_eq!(get_as(&app, &bob, "/users/bob-id").await.1, "/login");
+    assert!(sign_in(&app, "bob").await.0.starts_with("/login?error="));
+    assert_eq!(sign_in(&app, "boss").await.0, "/");
+}
+
+#[tokio::test]
+async fn admin_on_any_connected_server_is_not_signed_in_as_a_viewer() {
+    let (db, app) = viewer_access_app().await;
+    // "carol" is a plain viewer on Main and an administrator here.
+    let url = serve_accounts("carol").await;
+    db.upsert_server(&MediaServer::new(
+        "Second".into(),
+        &url,
+        "key".into(),
+        ServerKind::Jellyfin,
+    ))
+    .unwrap();
+    assert_eq!(sign_in(&app, "carol").await.0, "/");
+    assert_eq!(sign_in(&app, "alice").await.0, "/users/alice-id");
+}
+
+#[tokio::test]
+async fn overlong_sessions_are_limited_on_import_and_repaired_when_saved() {
+    let start = 1_754_145_837_i64;
+    // A 23-minute episode left open for months, one paused overnight, and one rewound a little.
+    let rows = json!([
+        {"id": 1, "user_id": 42, "user": "viewer", "media_type": "episode", "title": "Stuck",
+         "grandparent_title": "Show", "rating_key": "1", "started": start, "stopped": start + 29_000_000,
+         "paused_counter": 30_000, "duration": 1_352_000},
+        {"id": 2, "user_id": 42, "user": "viewer", "media_type": "episode", "title": "Paused",
+         "grandparent_title": "Show", "rating_key": "2", "started": start - 90_000,
+         "stopped": start - 90_000 + 31_352, "paused_counter": 30_000, "duration": 1_352_000},
+        {"id": 3, "user_id": 42, "user": "viewer", "media_type": "episode", "title": "Rewound",
+         "grandparent_title": "Show", "rating_key": "3", "started": start - 200_000,
+         "stopped": start - 200_000 + 3_000, "paused_counter": 0, "duration": 1_352_000},
+    ])
+    .to_string();
+    let read = |db: &Database| -> Vec<(String, i64, i64, String)> {
+        db.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT item_name, duration_secs, ended_epoch, ended_at FROM playback_sessions ORDER BY item_id NOT LIKE 'plex:%', item_id",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+    };
+    let options = ImportOptions::default();
+    let db = Database::open_in_memory().unwrap();
+    let report = import_bytes(&db, "t.json", rows.as_bytes(), &options).unwrap();
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Shortened 1 "))
+    );
+    let limited = read(&db);
+    let seen: Vec<_> = limited.iter().map(|r| (r.0.as_str(), r.1, r.2)).collect();
+    assert_eq!(
+        seen,
+        [
+            ("Stuck", 1_352, start + 31_352),
+            ("Paused", 1_352, start - 90_000 + 31_352),
+            ("Rewound", 3_000, start - 200_000 + 3_000),
+        ]
+    );
+    assert_eq!(db.count_overlong_sessions().unwrap(), 0);
+
+    // Put the session back the way versions without the limit saved it, next to two that must stay.
+    db.with_conn(|c| {
+        c.execute(
+            "UPDATE playback_sessions SET duration_secs = 28970000, ended_epoch = started_epoch + 29000000,
+                 ended_at = '2026-07-04T10:03:57+00:00' WHERE item_name = 'Stuck'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    for (id, source, kind) in [
+        (
+            "z-live",
+            "live_jellyfin",
+            octistat::models::MediaType::Episode,
+        ),
+        (
+            "z-tv",
+            "jellystat_json",
+            octistat::models::MediaType::LiveTv,
+        ),
+    ] {
+        let mut s = history_session(id, chrono::Utc::now() - chrono::Duration::hours(30));
+        s.source = source.into();
+        s.media_type = kind;
+        s.runtime_secs = Some(1_800);
+        s.duration_secs = 20_000;
+        assert!(db.insert_playback_session(&s).unwrap());
+    }
+
+    let app = build_router(AppState::new(
+        db.clone(),
+        TelemetryEngine::new(db.clone()),
+        false,
+    ));
+    let page = |app: Router| async move {
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        String::from_utf8(
+            axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    assert!(page(app.clone()).await.contains("Repair 1 overlong"));
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/db/repair-sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    assert!(!page(app).await.contains("overlong sessions"));
+
+    let repaired = read(&db);
+    assert_eq!(repaired[..], [&limited[..], &repaired[3..]].concat()[..]);
+    assert!(repaired[3..].iter().all(|r| r.1 == 20_000));
+    let again = import_bytes(&db, "t.json", rows.as_bytes(), &options).unwrap();
+    assert_eq!(again.sessions_imported, 0);
+}
+
+#[test]
+fn viewer_rows_ignore_estimated_clients_and_use_local_peak_hour() {
+    use chrono::{Local, Timelike};
+    let db = Database::open_in_memory().unwrap();
+    let start = chrono::Utc::now() - chrono::Duration::hours(20);
+    let add = |id: &str, user: &str, client: &str, device: &str, method, secs| {
+        let mut s = history_session(id, start);
+        s.user_id = format!("{user}-id");
+        s.username = user.into();
+        s.client_name = client.into();
+        s.device_name = device.into();
+        s.play_method = method;
+        s.duration_secs = secs;
+        assert!(db.insert_playback_session(&s).unwrap());
+    };
+    use octistat::models::PlayMethod::{DirectPlay, Transcode};
+    let estimated = "Plex watch history (estimated)";
+    add("a", "mixed", "Plex for Roku", "Den", Transcode, 600);
+    add("b", "mixed", "Plex for Roku", "Den", DirectPlay, 600);
+    for id in ["c", "d", "e"] {
+        add(id, "mixed", estimated, "Shield", DirectPlay, 5_000);
+    }
+    add(
+        "f",
+        "rebuilt",
+        "Jellyfin activity log (estimated)",
+        "Shield",
+        DirectPlay,
+        900,
+    );
+
+    let rows = db.user_directory(octistat::models::TimeRange::All).unwrap();
+    let row = |name: &str| rows.iter().find(|r| r.username == name).unwrap();
+    let mixed = row("mixed");
+    assert_eq!(mixed.play_count, 5);
+    assert_eq!(mixed.transcode_pct, Some(50.0));
+    assert_eq!(
+        (mixed.top_client.as_str(), mixed.top_device.as_str()),
+        ("Plex for Roku", "Den")
+    );
+    assert_eq!(mixed.peak_hour, start.with_timezone(&Local).hour() as usize);
+    let rebuilt = row("rebuilt");
+    assert_eq!(rebuilt.transcode_pct, None);
+    assert_eq!(
+        (rebuilt.top_client.as_str(), rebuilt.top_device.as_str()),
+        ("—", "Shield")
+    );
+}
+
+#[tokio::test]
+async fn stream_messages_report_whether_the_player_can_receive_them() {
+    let session = |id: &str, commands: Value, connected: bool| {
+        let mut session = movie(id, 60);
+        session["SupportedCommands"] = commands;
+        session["SupportsRemoteControl"] = json!(connected);
+        session
+    };
+    let sessions = json!([
+        session("web", json!(["DisplayMessage"]), true),
+        session("asleep", json!(["DisplayMessage"]), false),
+        session("roku", json!([]), false),
+        movie("legacy", 60),
+    ]);
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+    let log = sent.clone();
+    let url = serve_mock(
+        Router::new()
+            .route("/Sessions", get(move || async move { Json(sessions) }))
+            .route(
+                "/Sessions/{id}/Message",
+                post(
+                    move |axum::extract::Path(id): axum::extract::Path<String>,
+                          Json(body): Json<Value>| async move {
+                        log.lock().unwrap().push((id, body));
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            ),
+    )
+    .await;
+
+    let db = Database::open_in_memory().unwrap();
+    let server = MediaServer::new("Home".into(), &url, "key".into(), ServerKind::Jellyfin);
+    db.upsert_server(&server).unwrap();
+    let engine = TelemetryEngine::new(db.clone());
+    engine.poll_server_sessions(&server).await.unwrap();
+    let app = build_router(AppState::new(db, engine, false));
+    let live = get_text(&app, "/partials/live").await;
+    assert_eq!(live.matches("This player may not show messages").count(), 1);
+
+    for (id, expected) in [
+        ("web", "Message%20sent"),
+        ("legacy", "Message%20sent"),
+        ("asleep", "not%20connected"),
+        ("roku", "does%20not%20support"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/streams/message")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "server_id={}&session_id={id}&text=+Dinner+time+",
+                        server.id
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let location = response.headers()["location"].to_str().unwrap();
+        assert!(location.contains(expected), "{id}: {location}");
+    }
+
+    // Every player is still sent the message, without the timeout that shortens it on web players.
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 4);
+    for (_, body) in sent.iter() {
+        assert_eq!(
+            body,
+            &json!({"Header": "Octistat Admin", "Text": "Dinner time"})
+        );
+    }
 }

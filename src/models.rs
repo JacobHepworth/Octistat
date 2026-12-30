@@ -393,6 +393,12 @@ pub struct PlaybackSession {
 }
 
 impl PlaybackSession {
+    /// Plays rebuilt from watch history or activity logs carry this marker in their client name.
+    /// The real client and play method are unknown.
+    pub fn is_estimated(&self) -> bool {
+        self.client_name.ends_with("(estimated)")
+    }
+
     pub fn source_badge(&self) -> &'static str {
         match self.source.as_str() {
             "live_ferrofin" => "Ferrofin",
@@ -400,6 +406,7 @@ impl PlaybackSession {
             "live_jellyfin" | "live" => "Jellyfin",
             s if s.starts_with("jellystat") => "Jellystat",
             s if s.starts_with("tautulli") => "Plex / Tautulli",
+            "plex_history" => "Plex history (estimated)",
             "playback_reporting" => "Playback Reporting",
             "demo" => "Demo",
             _ => "Imported",
@@ -472,6 +479,9 @@ pub struct ActiveStream {
     pub bitrate_mbps: f64,
     pub transcode_speed: Option<f64>,
     pub started_at: DateTime<Utc>,
+    /// The player told its server that it cannot show on-screen messages.
+    #[serde(default)]
+    pub messages_unsupported: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,12 +593,14 @@ pub struct UserDirectoryRow {
     pub total_watch_secs: i64,
     pub avg_session_secs: i64,
     pub avg_completion_pct: f64,
-    pub transcode_pct: f64,
+    /// `None` when every play is estimated, because play methods are then unknown.
+    pub transcode_pct: Option<f64>,
     pub movie_secs: i64,
     pub episode_secs: i64,
     pub audio_secs: i64,
     pub top_client: String,
     pub top_device: String,
+    /// Hour of day in the server's local time zone (`TZ`).
     pub peak_hour: usize,
     pub last_seen: Option<DateTime<Utc>>,
     pub last_watched_title: Option<String>,
@@ -602,6 +614,7 @@ pub struct TimelineSegment {
     pub end_minute_of_day: f64,   // 0.0 .. 1440.0
     pub title: String,
     pub subtitle: Option<String>,
+    pub media_title: String,
     pub media_type: MediaType,
     pub play_method: PlayMethod,
     pub duration_secs: i64,
@@ -861,6 +874,32 @@ pub struct DatabaseHealth {
     pub earliest_session: Option<DateTime<Utc>>,
     pub latest_session: Option<DateTime<Utc>>,
 }
+/// Imported sessions this far past their title's length were left open by the recorder.
+/// An hour leaves room for rewinding and rewatching.
+pub(crate) const OVERLONG_MARGIN_SECS: i64 = 3_600;
+/// Shorter lengths are more likely bad metadata than real titles.
+pub(crate) const MIN_TRUSTED_RUNTIME_SECS: i64 = 60;
+
+impl NewPlaybackSession {
+    /// Cuts a session the recorder never closed down to its title's length. The fingerprint is
+    /// left alone so importing the same file again still finds the duplicate.
+    pub(crate) fn limit_overlong(&mut self) -> bool {
+        let Some(runtime) = self.runtime_secs.filter(|r| *r >= MIN_TRUSTED_RUNTIME_SECS) else {
+            return false;
+        };
+        if self.media_type == MediaType::LiveTv
+            || self.duration_secs <= runtime + OVERLONG_MARGIN_SECS
+        {
+            return false;
+        }
+        self.duration_secs = runtime;
+        self.ended_at = self
+            .ended_at
+            .min(self.started_at + chrono::Duration::seconds(runtime + self.paused_secs.max(0)));
+        true
+    }
+}
+
 impl MediaItemRecord {
     pub(crate) fn from_session(s: &NewPlaybackSession) -> Self {
         Self {

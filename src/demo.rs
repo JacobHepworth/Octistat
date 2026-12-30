@@ -696,6 +696,7 @@ pub fn seed_demo_data(db: &Database, engine: Option<&TelemetryEngine>) -> Result
                 bitrate_mbps: 48.5,
                 transcode_speed: None,
                 started_at: now - Duration::seconds(4_215),
+                messages_unsupported: false,
             },
             ActiveStream {
                 session_key: "demo_live_2".to_string(),
@@ -724,6 +725,7 @@ pub fn seed_demo_data(db: &Database, engine: Option<&TelemetryEngine>) -> Result
                 bitrate_mbps: 12.4,
                 transcode_speed: Some(3.8),
                 started_at: now - Duration::seconds(1_640),
+                messages_unsupported: false,
             },
             ActiveStream {
                 session_key: "demo_live_3".to_string(),
@@ -752,6 +754,7 @@ pub fn seed_demo_data(db: &Database, engine: Option<&TelemetryEngine>) -> Result
                 bitrate_mbps: 1.4,
                 transcode_speed: None,
                 started_at: now - Duration::seconds(318),
+                messages_unsupported: false,
             },
         ]);
     }

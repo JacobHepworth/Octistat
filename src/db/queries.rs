@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike, Utc};
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::identity::map_tracked_user;
@@ -16,12 +16,16 @@ use crate::models::{
 
 #[derive(Debug, Clone, Default)]
 pub struct HistoryFilter {
+    /// Access restriction for signed-in viewers. Unlike `user_id`, no value means "all users".
+    pub only_user_id: Option<String>,
     pub user_id: Option<String>,
     pub media_type: Option<String>,
     pub play_method: Option<String>,
     pub source: Option<String>,
     pub search: Option<String>,
     pub range: Option<TimeRange>,
+    pub date: Option<NaiveDate>,
+    pub month: Option<NaiveDate>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -466,7 +470,13 @@ impl Database {
         );
 
         let (weekday_hour_matrix, hourly_clock_secs) = build_time_matrices(&sessions);
-        let play_methods = build_play_method_breakdown(&sessions);
+        // Matches the transcode share shown beside it, which ignores estimated plays.
+        let recorded: Vec<PlaybackSession> = sessions
+            .iter()
+            .filter(|s| !s.is_estimated())
+            .cloned()
+            .collect();
+        let play_methods = build_play_method_breakdown(&recorded);
         let media_types = build_media_type_breakdown(&sessions);
         let clients = build_top_breakdown(&sessions, 6, |s| s.client_name.clone());
         let devices = build_top_breakdown(&sessions, 6, |s| s.device_name.clone());
@@ -947,8 +957,10 @@ impl Database {
 
     pub fn query_history(&self, filter: &HistoryFilter) -> Result<(Vec<PlaybackSession>, i64)> {
         let anchor = self.anchor_now()?;
+        // An explicit day or month replaces the rolling range, which could otherwise hide it.
         let start_epoch = filter
             .range
+            .filter(|_| filter.date.is_none() && filter.month.is_none())
             .map(|r| compute_window_epochs(anchor, r).0)
             .unwrap_or(0);
 
@@ -957,6 +969,10 @@ impl Database {
             let mut values: Vec<rusqlite::types::Value> =
                 vec![rusqlite::types::Value::Integer(start_epoch)];
 
+            if let Some(ref uid) = filter.only_user_id {
+                values.push(rusqlite::types::Value::Text(uid.clone()));
+                where_clauses.push(format!("user_id = ?{}", values.len()));
+            }
             if let Some(ref uid) = filter.user_id
                 && !uid.trim().is_empty()
                 && uid != "all"
@@ -994,6 +1010,21 @@ impl Database {
                 where_clauses.push(format!(
                     "(LOWER(item_name) LIKE ?{idx} OR LOWER(COALESCE(series_name, '')) LIKE ?{idx} OR LOWER(username) LIKE ?{idx} OR LOWER(client_name) LIKE ?{idx} OR LOWER(device_name) LIKE ?{idx})"
                 ));
+            }
+            if let Some(date) = filter.date {
+                let (start, end) = utc_day_bounds(date);
+                values.push(rusqlite::types::Value::Integer(start));
+                where_clauses.push(format!("started_epoch >= ?{}", values.len()));
+                values.push(rusqlite::types::Value::Integer(end));
+                where_clauses.push(format!("started_epoch < ?{}", values.len()));
+            } else if let Some(month) = filter.month {
+                let start_date = month_start(month);
+                let (start, _) = utc_day_bounds(start_date);
+                let (end, _) = utc_day_bounds(next_month(start_date));
+                values.push(rusqlite::types::Value::Integer(start));
+                where_clauses.push(format!("started_epoch >= ?{}", values.len()));
+                values.push(rusqlite::types::Value::Integer(end));
+                where_clauses.push(format!("started_epoch < ?{}", values.len()));
             }
 
             let where_sql = where_clauses.join(" AND ");
@@ -1287,6 +1318,18 @@ fn build_activity_stacks(
             false,
         )
     }
+}
+
+fn utc_day_bounds(date: NaiveDate) -> (i64, i64) {
+    let start = date
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| Utc.from_utc_datetime(&dt).timestamp())
+        .unwrap_or(0);
+    let end = (date + Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| Utc.from_utc_datetime(&dt).timestamp())
+        .unwrap_or(start);
+    (start, end)
 }
 
 fn month_start(date: NaiveDate) -> NaiveDate {
@@ -1616,14 +1659,16 @@ fn build_user_directory_row(
     } else {
         0.0
     };
+    let recorded = sessions.iter().filter(|s| !s.is_estimated()).count();
     let transcodes = sessions
         .iter()
-        .filter(|s| s.play_method == PlayMethod::Transcode)
-        .count() as i64;
-    let transcode_pct = if play_count > 0 {
-        (transcodes as f64 / play_count as f64) * 100.0
+        .filter(|s| !s.is_estimated() && s.play_method == PlayMethod::Transcode)
+        .count();
+    let transcode_pct = if recorded > 0 {
+        Some((transcodes as f64 / recorded as f64) * 100.0)
     } else {
-        0.0
+        // No plays at all is a plain 0%; only estimated plays means the share is unknown.
+        sessions.is_empty().then_some(0.0)
     };
 
     let mut movie_secs = 0i64;
@@ -1641,9 +1686,14 @@ fn build_user_directory_row(
             MediaType::Audio => audio_secs += s.duration_secs,
             _ => {}
         }
-        *clients.entry(s.client_name.as_str()).or_insert(0) += s.duration_secs.max(1);
-        *devices.entry(s.device_name.as_str()).or_insert(0) += s.duration_secs.max(1);
-        hours[s.started_at.hour() as usize] += s.duration_secs.max(1);
+        if !s.is_estimated() {
+            *clients.entry(s.client_name.as_str()).or_insert(0) += s.duration_secs.max(1);
+        }
+        // Estimated plays do name a device, but only use it when nothing was recorded.
+        if recorded == 0 || !s.is_estimated() {
+            *devices.entry(s.device_name.as_str()).or_insert(0) += s.duration_secs.max(1);
+        }
+        hours[s.started_at.with_timezone(&Local).hour() as usize] += s.duration_secs.max(1);
         *day_secs.entry(s.started_at.date_naive()).or_insert(0) += s.duration_secs;
     }
 
@@ -1780,6 +1830,12 @@ fn build_user_swimlanes(
                 end_minute_of_day: end_min,
                 title: s.item_name.clone(),
                 subtitle,
+                media_title: s
+                    .series_name
+                    .as_deref()
+                    .filter(|show| !show.is_empty())
+                    .unwrap_or(&s.item_name)
+                    .to_string(),
                 media_type: s.media_type,
                 play_method: s.play_method,
                 duration_secs: s.duration_secs,

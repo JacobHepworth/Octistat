@@ -33,11 +33,11 @@
   }
 
   function apply(layout) {
-    for (const id of layout.order) {
-      const panel = widgets.get(id);
-      panel.hidden = !layout.sections.includes(id);
-      home.append(panel);
-    }
+    const panels = layout.order.map(id => widgets.get(id));
+    const shown = [...home.children].filter(node => node.dataset.widget);
+    // Moving a panel drops focus inside it, so only move them when the order changes.
+    if (panels.some((panel, index) => panel !== shown[index])) home.append(...panels);
+    for (const id of layout.order) widgets.get(id).hidden = !layout.sections.includes(id);
     for (const node of metrics) node.hidden = !layout.metrics.includes(node.dataset.metric);
     home.querySelectorAll('[data-field]').forEach(node => {
       node.hidden = !layout.fields.includes(node.dataset.field);

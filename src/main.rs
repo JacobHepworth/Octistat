@@ -57,7 +57,7 @@ enum Commands {
         #[arg(long)]
         no_auth: bool,
     },
-    /// Import a Jellystat (.json, .jsonl, .bac, .sql) or Tautulli / Plex (tautulli.db, .csv, .json) backup from CLI
+    /// Import a Jellystat (.json, .jsonl, .bac, .sql) or Tautulli / Plex (tautulli.db, .csv, .json, Plex library .db) backup from CLI
     Import {
         /// Path to backup/export file
         file: PathBuf,

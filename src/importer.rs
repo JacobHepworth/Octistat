@@ -15,6 +15,11 @@ use crate::models::{
 };
 use crate::sync::{classify_resolution, normalize_uuid_str};
 
+mod plex_history;
+
+/// Largest upload or extracted archive entry. Plex library databases often exceed 512 MiB.
+pub const MAX_IMPORT_BYTES: usize = 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
     pub override_server_id: Option<String>,
@@ -44,6 +49,7 @@ struct StagedIngest {
 /// Automatically detects:
 /// - `.zip` archives wrapping any supported backup (e.g. `tautulli.backup-*.sched.db.zip`, zipped `.json`/`.sql`/`.bac`)
 /// - Tautulli SQLite database (`tautulli.db` from Plex)
+/// - Plex library database (`com.plexapp.plugins.library.db`), rebuilding plays from watch history
 /// - Jellystat v2 SQLite backup (`.bac` / `.sqlite` / `.db`)
 /// - Jellystat v1 monolithic JSON backup (`.json`)
 /// - Jellystat streaming JSONL backup (`.jsonl` / `.ndjson`)
@@ -81,7 +87,7 @@ pub fn import_bytes(
             .tempfile()
             .context("Failed to stage temporary SQLite file for import")?;
         std::io::Write::write_all(&mut tmp, bytes)?;
-        parse_sqlite_backup(tmp.path(), options)?
+        parse_sqlite_backup(tmp.path(), db, options)?
     } else {
         let text = String::from_utf8_lossy(bytes);
         parse_text_backup(filename, &text, options)?
@@ -111,6 +117,17 @@ pub fn import_bytes(
                 is_demo: false,
             }
         });
+    }
+
+    let shortened = staged
+        .sessions
+        .iter_mut()
+        .filter_map(|s| s.limit_overlong().then_some(()))
+        .count();
+    if shortened > 0 {
+        staged.warnings.push(format!(
+            "Shortened {shortened} sessions that ran more than an hour past their title's length. The original recorder likely never closed them."
+        ));
     }
 
     let users_vec: Vec<TrackedUser> = staged.users.into_values().collect();
@@ -158,11 +175,11 @@ pub fn import_file(db: &Database, path: &Path, options: &ImportOptions) -> Resul
 }
 
 /// Extracts the best supported backup file from a `.zip` archive (e.g. `tautulli.backup-*.sched.db.zip`).
-/// Includes a safety cap (512 MiB) against zip bombs.
+/// Includes a safety cap (`MAX_IMPORT_BYTES`) against zip bombs.
 fn extract_supported_from_zip(archive_name: &str, bytes: &[u8]) -> Result<(String, Vec<u8>)> {
     use std::io::Read;
 
-    const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_EXTRACTED_BYTES: u64 = MAX_IMPORT_BYTES as u64;
     const SUPPORTED_EXTS: &[&str] = &[
         ".db", ".sqlite", ".sqlite3", ".bac", ".json", ".jsonl", ".ndjson", ".sql", ".csv", ".tsv",
     ];
@@ -212,7 +229,7 @@ fn extract_supported_from_zip(archive_name: &str, bytes: &[u8]) -> Result<(Strin
     };
 
     if declared_size > MAX_EXTRACTED_BYTES {
-        bail!("Entry '{entry_name}' inside '{archive_name}' exceeds the 512 MiB extraction limit");
+        bail!("Entry '{entry_name}' inside '{archive_name}' exceeds the 1 GiB extraction limit");
     }
 
     let mut entry = archive.by_index(idx)?;
@@ -220,7 +237,7 @@ fn extract_supported_from_zip(archive_name: &str, bytes: &[u8]) -> Result<(Strin
     let mut limited = entry.by_ref().take(MAX_EXTRACTED_BYTES + 1);
     limited.read_to_end(&mut out)?;
     if out.len() as u64 > MAX_EXTRACTED_BYTES {
-        bail!("Entry '{entry_name}' inside '{archive_name}' exceeds the 512 MiB extraction limit");
+        bail!("Entry '{entry_name}' inside '{archive_name}' exceeds the 1 GiB extraction limit");
     }
 
     let base_name = Path::new(&entry_name)
@@ -236,7 +253,11 @@ fn extract_supported_from_zip(archive_name: &str, bytes: &[u8]) -> Result<(Strin
 // SQLite Importers: Tautulli (`tautulli.db`) & Jellystat v2 (`.bac`)
 // ============================================================================
 
-fn parse_sqlite_backup(path: &Path, options: &ImportOptions) -> Result<StagedIngest> {
+fn parse_sqlite_backup(
+    path: &Path,
+    db: &Database,
+    options: &ImportOptions,
+) -> Result<StagedIngest> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -258,6 +279,8 @@ fn parse_sqlite_backup(path: &Path, options: &ImportOptions) -> Result<StagedIng
 
     if has_table_ci("session_history") {
         parse_tautulli_sqlite(&conn, &tables, options)
+    } else if plex_history::is_plex_library(&tables) {
+        plex_history::parse(&conn, db, options)
     } else {
         parse_jellystat_sqlite(&conn, &tables, options)
     }
@@ -510,7 +533,7 @@ fn parse_jellystat_sqlite(
 
     if !found_activity_table {
         bail!(
-            "Unrecognized SQLite schema (found tables: {}). Expected Jellystat (.bac) or Tautulli (tautulli.db) tables.",
+            "Unrecognized SQLite schema (found tables: {}). Expected Jellystat (.bac), Tautulli (tautulli.db) or Plex library (com.plexapp.plugins.library.db) tables.",
             tables.join(", ")
         );
     }

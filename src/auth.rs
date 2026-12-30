@@ -4,7 +4,7 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
 use axum::{
-    extract::{Request, State},
+    extract::{Query, Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
@@ -175,7 +175,9 @@ impl Database {
 
     /// Creates a session token after successfully authenticating a user against Jellyfin or Ferrofin
     /// (`/Users/AuthenticateByName`). Administrators receive `AuthRole::Admin`; non-admin media users
-    /// receive `AuthRole::Viewer` scoped strictly to their own user ID (and its unified canonical profile).
+    /// receive `AuthRole::Viewer` scoped strictly to their own user ID. The account's own ID is stored,
+    /// and `validate_session_principal` resolves its unified profile on each request, so linking or
+    /// unlinking accounts takes effect on open sessions.
     pub fn create_media_sso_session(
         &self,
         username: &str,
@@ -193,19 +195,7 @@ impl Database {
             AuthRole::Viewer
         };
 
-        // Resolve if this media_user_id was merged into another canonical target ID
-        let resolved_user_id: String = self.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT COALESCE(merged_into, user_id) FROM users WHERE user_id = ?1",
-                    params![media_user_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or_else(|| media_user_id.to_string()))
-        })?;
-
-        let scoped_id = (!is_admin).then_some(resolved_user_id);
+        let scoped_id = (!is_admin).then_some(media_user_id);
 
         self.with_conn(|conn| {
             conn.execute(
@@ -291,16 +281,20 @@ impl Database {
         Ok(Some(raw_session))
     }
 
+    /// Resolves a session cookie. Viewer sessions are rejected while viewer sign-in is disabled or
+    /// when they have no user to be scoped to.
     pub fn validate_session_principal(&self, raw_token: &str) -> Result<Option<AuthPrincipal>> {
         let token_hash = hash_token(raw_token.trim());
         let now = Utc::now();
-        self.with_conn(|conn| {
+        let principal = self.with_conn(|conn| {
             let row: Option<(String, String, Option<String>, String, String)> = conn
                 .query_row(
                     "
-                    SELECT username, role, scoped_user_id, auth_provider, expires_at
-                    FROM auth_sessions
-                    WHERE token_hash = ?1
+                    SELECT s.username, s.role, COALESCE(u.merged_into, s.scoped_user_id),
+                           s.auth_provider, s.expires_at
+                    FROM auth_sessions s
+                    LEFT JOIN users u ON u.user_id = s.scoped_user_id
+                    WHERE s.token_hash = ?1
                     ",
                     params![token_hash],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -318,7 +312,19 @@ impl Database {
                 }));
             }
             Ok(None)
-        })
+        })?;
+
+        if let Some(p) = &principal
+            && p.role == AuthRole::Viewer
+            && (p
+                .scoped_user_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+                || !self.allow_viewer_login()?)
+        {
+            return Ok(None);
+        }
+        Ok(principal)
     }
 
     pub fn revoke_session_token(&self, raw_token: &str) -> Result<()> {
@@ -332,8 +338,9 @@ impl Database {
         })
     }
 
+    /// On unless an administrator has turned it off.
     pub fn allow_viewer_login(&self) -> Result<bool> {
-        self.get_setting_bool(SETTING_ALLOW_VIEWER_LOGIN, false)
+        self.get_setting_bool(SETTING_ALLOW_VIEWER_LOGIN, true)
     }
 
     pub fn set_allow_viewer_login(&self, allow: bool) -> Result<()> {
@@ -479,11 +486,31 @@ pub async fn auth_gate_middleware(
             return next.run(req).await;
         }
 
-        // Scoped Viewer role: can only view their own `/users/{their_id}` profile & logout!
+        // Scoped Viewer role: their own `/users/{their_id}` profile, plus the history pages and
+        // exports, whose handlers restrict every query to the principal's user ID.
         let my_uid = principal.scoped_user_id.clone().unwrap_or_default();
         let my_profile_url = format!("/users/{}", url_enc(&my_uid));
 
         if req.method() == Method::GET {
+            if matches!(
+                path.as_str(),
+                "/history" | "/api/v1/export/history.csv" | "/api/v1/export/history.json"
+            ) {
+                req.extensions_mut().insert(principal);
+                return next.run(req).await;
+            }
+            // Title pages cover every viewer, so title links open the viewer's own sessions instead.
+            if path == "/media"
+                && let Ok(Query(params)) =
+                    Query::<std::collections::HashMap<String, String>>::try_from_uri(req.uri())
+                && let Some(title) = params.get("title")
+            {
+                let mut href = format!("/history?q={}", url_enc(title));
+                if let Some(range) = params.get("range") {
+                    href.push_str(&format!("&range={}", url_enc(range)));
+                }
+                return Redirect::to(&href).into_response();
+            }
             if let Some(req_uid_enc) = path.strip_prefix("/users/") {
                 let req_uid = url_decode_simple(req_uid_enc);
                 if req_uid == my_uid {

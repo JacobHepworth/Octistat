@@ -26,7 +26,7 @@ pub fn render_setup_page(
                     }
                     div class="panel-body" style="padding:22px; display:flex; flex-direction:column; gap:16px;" {
                         p style="color:var(--text-muted); font-size:13px;" {
-                            "Use a Jellyfin or Ferrofin administrator account to connect the server, sync users and enable sign-in. For Plex, set up a local administrator below, then add the server under Imports & servers."
+                            "Use a Jellyfin or Ferrofin administrator account to connect the server, sync users and enable sign-in. For Plex, set up a local administrator below, then add the server under Settings."
                         }
 
                         @if let Some(err) = error_msg {
@@ -155,7 +155,7 @@ pub fn render_login_page(
                             p style="font-size:12.5px; color:var(--text-muted);" {
                                 "Sign in with a connected media server account."
                                 @if allow_viewer_login {
-                                    " Viewers open their own timeline."
+                                    " Administrators see the whole server. Everyone else sees only their own activity."
                                 } @else {
                                     " Administrator accounts only."
                                 }

@@ -1,12 +1,13 @@
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate};
 use maud::{Markup, PreEscaped, html};
 
 use crate::models::{
     BreakdownBucket, ConcurrencyPoint, DailyMediaStack, MediaType, PlayMethod, UserSwimlaneDay,
 };
+use crate::ui::overview::url_enc;
 
 pub fn fmt_duration_short(secs: i64) -> String {
     let s = secs.max(0);
@@ -26,6 +27,35 @@ pub fn fmt_duration_short(secs: i64) -> String {
 pub fn fmt_hours_decimal(secs: i64) -> String {
     let h = secs.max(0) as f64 / 3600.0;
     format!("{h:.1} h")
+}
+
+/// Optional History filters applied when a chart datapoint is opened.
+#[derive(Clone, Copy, Default)]
+pub struct ChartScope<'a> {
+    pub user_id: Option<&'a str>,
+    pub search: Option<&'a str>,
+}
+
+/// History URL for one UTC day, or for the month when `monthly` is true.
+pub fn history_period_href(date: NaiveDate, monthly: bool, scope: ChartScope<'_>) -> String {
+    let mut href = if monthly {
+        format!("/history?range=all&month={}", date.format("%Y-%m"))
+    } else {
+        format!("/history?range=all&date={}", date.format("%Y-%m-%d"))
+    };
+    if let Some(uid) = scope.user_id.filter(|id| !id.is_empty()) {
+        href.push_str("&user_id=");
+        href.push_str(&url_enc(uid));
+    }
+    if let Some(q) = scope.search.filter(|q| !q.is_empty()) {
+        href.push_str("&q=");
+        href.push_str(&url_enc(q));
+    }
+    href
+}
+
+pub fn media_title_href(title: &str) -> String {
+    format!("/media?title={}", url_enc(title))
 }
 
 fn xml_escape(raw: &str) -> String {
@@ -104,7 +134,11 @@ pub fn render_sparkline(values: &[f64], color: &str, width: u32, height: u32) ->
 }
 
 /// 2. Stacked Daily Media Watch-Time Chart + Play Count Trend Line
-pub fn render_stacked_media_timeline(days: &[DailyMediaStack], height: u32) -> Markup {
+pub fn render_stacked_media_timeline(
+    days: &[DailyMediaStack],
+    height: u32,
+    scope: ChartScope<'_>,
+) -> Markup {
     let w = 860.0f64;
     let h = height as f64;
     let pad_l = 46.0;
@@ -212,9 +246,10 @@ pub fn render_stacked_media_timeline(days: &[DailyMediaStack], height: u32) -> M
             fmt_duration_short(d.audio_secs)
         ));
         let hx = pad_l + (idx as f64) * slot_w;
+        let href = xml_escape(&history_period_href(d.date, monthly, scope));
         let _ = write!(
             svg,
-            r##"<rect class="hover-col" x="{hx:.2}" y="{pad_t:.1}" width="{slot_w:.2}" height="{plot_h:.1}" fill="transparent" data-tip="{tip}"><title>{tip}</title></rect>"##
+            r##"<a href="{href}" data-tip="{tip}" aria-label="{tip}"><rect class="hover-col" x="{hx:.2}" y="{pad_t:.1}" width="{slot_w:.2}" height="{plot_h:.1}" fill="transparent"><title>{tip}</title></rect></a>"##
         );
 
         if idx % label_every == 0 || idx == n - 1 {
@@ -373,9 +408,14 @@ pub fn render_concurrency_bandwidth_chart(points: &[ConcurrencyPoint], height: u
             "{} · Peak {} concurrent streams ({} transcoding) · {:.1} Mbps peak throughput",
             p.label, p.total_streams, p.transcode_streams, p.total_mbps
         ));
+        let href = xml_escape(&history_period_href(
+            p.timestamp.date_naive(),
+            false,
+            ChartScope::default(),
+        ));
         let _ = write!(
             svg,
-            r##"<rect class="hover-col" x="{hx:.2}" y="{pad_t:.1}" width="{col_w:.2}" height="{plot_h:.1}" fill="transparent" data-tip="{tip}"><title>{tip}</title></rect>"##
+            r##"<a href="{href}" data-tip="{tip}" aria-label="{tip}"><rect class="hover-col" x="{hx:.2}" y="{pad_t:.1}" width="{col_w:.2}" height="{plot_h:.1}" fill="transparent"><title>{tip}</title></rect></a>"##
         );
         if i % lbl_every == 0 || i == n - 1 {
             let lbl = xml_escape(&p.label);
@@ -457,7 +497,7 @@ pub fn render_weekday_hour_heatmap(matrix: &[[i64; 24]; 7]) -> Markup {
 }
 
 /// 5. 365-Day Daily Watch Intensity Calendar Heatmap (Global & Per-User)
-pub fn render_calendar_heatmap(days: &[(chrono::NaiveDate, i64)]) -> Markup {
+pub fn render_calendar_heatmap(days: &[(NaiveDate, i64)], scope: ChartScope<'_>) -> Markup {
     if days.is_empty() {
         return html! { div class="empty-chart" { "No calendar data" } };
     }
@@ -521,9 +561,10 @@ pub fn render_calendar_heatmap(days: &[(chrono::NaiveDate, i64)]) -> Markup {
                 "No playback".to_string()
             }
         ));
+        let href = xml_escape(&history_period_href(*date, false, scope));
         let _ = write!(
             svg,
-            r##"<rect class="heat-cell" x="{x:.1}" y="{y:.1}" width="{cell:.1}" height="{cell:.1}" rx="2.4" fill="{fill}" data-tip="{tip}"><title>{tip}</title></rect>"##
+            r##"<a href="{href}" data-tip="{tip}" aria-label="{tip}"><rect class="heat-cell" x="{x:.1}" y="{y:.1}" width="{cell:.1}" height="{cell:.1}" rx="2.4" fill="{fill}"><title>{tip}</title></rect></a>"##
         );
     }
 
@@ -751,7 +792,7 @@ pub fn render_horizontal_bars(buckets: &[BreakdownBucket]) -> Markup {
 }
 
 /// 9. Per-User 24-Hour (`00:00` → `24:00`) Multi-Day Swimlane / Gantt Playback Timeline!
-pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay]) -> Markup {
+pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) -> Markup {
     if days.is_empty() {
         return html! { div class="empty-chart" { "No sessions recorded for swimlane timeline" } };
     }
@@ -791,12 +832,25 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay]) -> Markup {
             chrono::Weekday::Sat | chrono::Weekday::Sun
         );
         let label_color = if is_weekend { "#cbd5e1" } else { "#94a3b8" };
+        let day_href = xml_escape(&history_period_href(
+            day.date,
+            false,
+            ChartScope {
+                user_id: Some(user_id),
+                search: None,
+            },
+        ));
+        let day_tip = xml_escape(&format!(
+            "{} · {} watched",
+            day.date.format("%a %b %d, %Y"),
+            fmt_duration_short(day.total_watch_secs)
+        ));
 
         // Swimlane track background
         let _ = write!(
             svg,
             r##"<rect x="{pad_l:.1}" y="{y:.1}" width="{plot_w:.1}" height="{row_h:.1}" rx="4" fill="rgba(15,23,42,0.72)" stroke="rgba(148,163,184,0.07)"/>
-                <text x="{:.1}" y="{:.1}" fill="{label_color}" font-size="10.5" font-family="var(--font-mono)" text-anchor="end">{date_lbl}</text>"##,
+                <a href="{day_href}" data-tip="{day_tip}" aria-label="{day_tip}"><text x="{:.1}" y="{:.1}" fill="{label_color}" font-size="10.5" font-family="var(--font-mono)" text-anchor="end">{date_lbl}</text></a>"##,
             pad_l - 10.0,
             y + row_h * 0.65
         );
@@ -840,9 +894,10 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay]) -> Markup {
 
             let by = y + 3.0;
             let bh = row_h - 6.0;
+            let title_href = xml_escape(&media_title_href(&seg.media_title));
             let _ = write!(
                 svg,
-                r##"<g class="swim-block" data-tip="{tip}">
+                r##"<a class="swim-block" href="{title_href}" data-tip="{tip}" aria-label="{tip}">
                     <rect x="{x0:.2}" y="{by:.2}" width="{bw:.2}" height="{bh:.2}" rx="3.2" fill="{fill}" fill-opacity="0.86" stroke="{stroke}" stroke-width="{stroke_w}"/>
                     <title>{tip}</title>"##
             );
@@ -865,7 +920,7 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay]) -> Markup {
                     y + row_h * 0.65
                 );
             }
-            svg.push_str("</g>");
+            svg.push_str("</a>");
         }
 
         // Right-hand daily total duration pill

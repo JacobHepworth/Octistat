@@ -15,7 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tokio::time::Instant;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::db::{Database, LiveCheckpoint};
 use crate::models::{
@@ -55,6 +55,16 @@ struct SessionTracker {
     // A reconnect can span an empty poll. Keep the fingerprint briefly without showing
     // a stopped stream as live or leaving a checkpoint behind.
     recent: Vec<TrackedLiveSession>,
+}
+
+/// What the server knows about a player's ability to show an on-screen message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageDelivery {
+    Sent,
+    /// The player can show messages, but has no open connection to receive one.
+    NotConnected,
+    /// The player never declared support for on-screen messages.
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +112,8 @@ struct TrackedLiveSession {
     webhook_start_sent: bool,
     #[serde(default)]
     persisted_to_history: bool,
+    #[serde(default)]
+    messages_unsupported: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +149,7 @@ struct ParsedSessionDto {
     bitrate_kbps: Option<i64>,
     item: ParsedNowPlayingDto,
     transcode: Option<ParsedTranscodeDto>,
+    messages_unsupported: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -645,6 +658,19 @@ impl TelemetryEngine {
         resp.status().is_success()
     }
 
+    /// Returns true only when the server definitively rejects the saved credential (HTTP 401).
+    /// Network failures and other statuses are inconclusive, so they never discard a working key.
+    pub(crate) async fn saved_key_rejected(&self, server: &MediaServer) -> bool {
+        let base = server.url.trim().trim_end_matches('/');
+        self.http
+            .get(format!("{base}/Sessions"))
+            .header("X-Emby-Token", server.api_key.trim())
+            .header("Authorization", Self::auth_header(&server.api_key))
+            .send()
+            .await
+            .is_ok_and(|resp| resp.status() == reqwest::StatusCode::UNAUTHORIZED)
+    }
+
     /// Authenticates a user's username & password directly against a Jellyfin or Ferrofin server
     /// via `POST /Users/AuthenticateByName`.
     pub async fn authenticate_by_name(
@@ -1101,6 +1127,16 @@ impl TelemetryEngine {
         &self,
         server: &MediaServer,
     ) -> Result<Vec<ParsedSessionDto>> {
+        // Parse individually so one malformed entry never aborts the poll.
+        Ok(self
+            .fetch_raw_sessions(server)
+            .await?
+            .iter()
+            .filter_map(parse_playing_session_dto)
+            .collect())
+    }
+
+    async fn fetch_raw_sessions(&self, server: &MediaServer) -> Result<Vec<Value>> {
         let base = server.url.trim_end_matches('/');
         let body: Value = self
             .http
@@ -1118,11 +1154,7 @@ impl TelemetryEngine {
         let raw_sessions =
             extract_json_array(&body, &["Items", "items", "Sessions", "sessions", "data"])
                 .context("Unexpected /Sessions JSON root shape (expected array or Items object)")?;
-        // Parse individually so one malformed entry never aborts the poll.
-        Ok(raw_sessions
-            .iter()
-            .filter_map(parse_playing_session_dto)
-            .collect())
+        Ok(raw_sessions.to_vec())
     }
 
     fn apply_sessions(
@@ -1302,6 +1334,7 @@ impl TelemetryEngine {
                     existing.runtime_secs = runtime_secs;
                 }
                 existing.last_seen_at = now;
+                existing.messages_unsupported = sess.messages_unsupported;
                 if sess.remote_end_point.is_some() {
                     existing.ip_address = sess.remote_end_point;
                 }
@@ -1435,6 +1468,7 @@ impl TelemetryEngine {
                         recovering: false,
                         webhook_start_sent: false,
                         persisted_to_history: false,
+                        messages_unsupported: sess.messages_unsupported,
                     },
                 );
             }
@@ -1660,26 +1694,42 @@ impl TelemetryEngine {
         jellyfin_session_id: &str,
         header_text: &str,
         text: &str,
-    ) -> Result<()> {
+    ) -> Result<MessageDelivery> {
         if server.is_plex() {
             anyhow::bail!("Plex does not support on-screen messages");
         }
+        let text = text.trim();
+        if text.is_empty() {
+            anyhow::bail!("Enter a message to send");
+        }
+        // Always send, even if the player looks unreachable: this only decides what to report.
+        let delivery = match self.fetch_raw_sessions(server).await {
+            Ok(sessions) => sessions
+                .iter()
+                .find(|s| val_str(s, &["Id", "id"]).as_deref() == Some(jellyfin_session_id))
+                .map_or(MessageDelivery::Sent, message_delivery),
+            Err(err) => {
+                debug!("Could not check message support: {err:#}");
+                MessageDelivery::Sent
+            }
+        };
         let base = server.url.trim_end_matches('/');
         let url = format!("{base}/Sessions/{jellyfin_session_id}/Message");
         self.http
             .post(&url)
             .header("X-Emby-Token", server.api_key.trim())
             .header("Authorization", Self::auth_header(&server.api_key))
+            // No TimeoutMs: with one, web-based players show a toast without the header that
+            // vanishes after 3 seconds. Without one they show a dialog until it is dismissed.
             .json(&serde_json::json!({
                 "Header": header_text,
-                "Text": text,
-                "TimeoutMs": 8000
+                "Text": text
             }))
             .send()
             .await?
             .error_for_status()
             .context("Server rejected OSD message")?;
-        Ok(())
+        Ok(delivery)
     }
 
     /// Pulls historical watch sessions directly from a Jellyfin server's *Playback Reporting* plugin
@@ -2029,6 +2079,24 @@ fn item_genres(item: &Value) -> Option<String> {
     .find_map(|key| item.get(*key).and_then(crate::preferences::tags))
 }
 
+/// Jellyfin and Ferrofin accept a message for any session and drop it silently when the player
+/// cannot receive it, so the session itself is the only evidence of delivery.
+fn message_delivery(session: &Value) -> MessageDelivery {
+    let connected = val_bool(session, &["SupportsRemoteControl", "supportsRemoteControl"]);
+    let commands = session
+        .get("SupportedCommands")
+        .or_else(|| session.get("supportedCommands"))
+        .or_else(|| session.pointer("/Capabilities/SupportedCommands"))
+        .and_then(Value::as_array);
+    let declared = commands.map(|list| list.iter().any(|c| c.as_str() == Some("DisplayMessage")));
+    match (declared, connected) {
+        (Some(false), _) => MessageDelivery::Unsupported,
+        (_, Some(false)) => MessageDelivery::NotConnected,
+        // Older servers may omit these fields. Trust the accepted request then.
+        _ => MessageDelivery::Sent,
+    }
+}
+
 fn parse_playing_session_dto(entry: &Value) -> Option<ParsedSessionDto> {
     let item_val = entry
         .get("NowPlayingItem")
@@ -2157,6 +2225,7 @@ fn parse_playing_session_dto(entry: &Value) -> Option<ParsedSessionDto> {
         bitrate_kbps: None,
         item,
         transcode,
+        messages_unsupported: message_delivery(entry) == MessageDelivery::Unsupported,
     })
 }
 
@@ -2212,6 +2281,7 @@ fn to_active_stream_view(s: &TrackedLiveSession) -> ActiveStream {
         bitrate_mbps: (bitrate_mbps * 10.0).round() / 10.0,
         transcode_speed: s.transcode_speed,
         started_at: s.started_at,
+        messages_unsupported: s.messages_unsupported,
     }
 }
 

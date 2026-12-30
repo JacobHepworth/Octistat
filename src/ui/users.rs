@@ -1,7 +1,7 @@
 use maud::{Markup, html};
 
 use crate::charts::{
-    fmt_duration_short, fmt_hours_decimal, genre_breakdown, render_calendar_heatmap,
+    ChartScope, fmt_duration_short, fmt_hours_decimal, genre_breakdown, render_calendar_heatmap,
     render_donut_chart, render_horizontal_bars, render_polar_clock_24h, render_sparkline,
     render_stacked_media_timeline, render_user_swimlane_timeline, render_weekday_hour_heatmap,
 };
@@ -10,6 +10,23 @@ use crate::models::{
 };
 use crate::ui::layout::fmt_int;
 use crate::ui::overview::{media_type_pill, play_method_pill, url_enc};
+
+/// Transcode share of recorded plays, or a dash when only estimated plays exist.
+pub(crate) fn transcode_pill(pct: Option<f64>) -> Markup {
+    let Some(pct) = pct else {
+        return html! {
+            span class="pill pill-slate" title="Estimated plays have no recorded play method" { "—" }
+        };
+    };
+    let class = if pct > 40.0 {
+        "pill pill-rose"
+    } else if pct > 15.0 {
+        "pill pill-amber"
+    } else {
+        "pill pill-emerald"
+    };
+    html! { span class=(class) { (format!("{pct:.0}%")) } }
+}
 
 pub fn render_users_directory(
     users: &[UserDirectoryRow],
@@ -42,7 +59,7 @@ pub fn render_users_directory(
                             th { "Avg Completion" }
                             th { "Media Mix" }
                             th { "Transcode" }
-                            th { "Peak Hour" }
+                            th title="Local time on the Octistat server" { "Peak Hour (local)" }
                             th { "Top Client & Device" }
                             th { "14d Activity" }
 
@@ -109,9 +126,7 @@ fn render_directory_row(u: &UserDirectoryRow, range: TimeRange) -> Markup {
                 }
             }
             td class="mono" {
-                span class=(if u.transcode_pct > 40.0 { "pill pill-rose" } else if u.transcode_pct > 15.0 { "pill pill-amber" } else { "pill pill-emerald" }) {
-                    (format!("{:.0}%", u.transcode_pct))
-                }
+                (transcode_pill(u.transcode_pct))
             }
             td class="mono" { (format!("{:02}:00", u.peak_hour)) }
             td style="color:var(--text-muted);" { (u.top_client) " · " (u.top_device) }
@@ -446,16 +461,16 @@ pub fn render_user_detail(
             div class="kpi-card" {
                 div class="kpi-top" { span class="kpi-label" { "Stream Efficiency" } }
                 div class="kpi-mid" {
-                    div class="kpi-val mono" { (format!("{:.0}% Direct", 100.0 - u.transcode_pct)) }
+                    div class="kpi-val mono" { (u.transcode_pct.map_or_else(|| "Not recorded".to_string(), |p| format!("{:.0}% Direct", 100.0 - p))) }
                 }
                 div class="kpi-foot mono" {
-                    span { (format!("{:.1}% transcoded", u.transcode_pct)) }
+                    span { (u.transcode_pct.map_or_else(|| "Estimated plays only".to_string(), |p| format!("{p:.1}% transcoded"))) }
                     span { (format!("{:.1} GB est. data", detail.total_data_gb)) }
                 }
             }
             div class="kpi-card" {
                 div class="kpi-top" { span class="kpi-label" { "Circadian Peak" } }
-                div class="kpi-mid" { div class="kpi-val mono" { (format!("{:02}:00 UTC", u.peak_hour)) } }
+                div class="kpi-mid" { div class="kpi-val mono" { (format!("{:02}:00 local", u.peak_hour)) } }
                 div class="kpi-foot mono" {
                     span { "Paused: " (fmt_duration_short(detail.total_paused_secs)) }
                     span { (u.top_client) }
@@ -486,7 +501,7 @@ pub fn render_user_detail(
                 }
             }
             div class="panel-body" {
-                (render_user_swimlane_timeline(&detail.swimlane_days))
+                (render_user_swimlane_timeline(&detail.swimlane_days, &detail.user.user_id))
             }
         }
 
@@ -516,7 +531,14 @@ pub fn render_user_detail(
                     span class="panel-sub mono" { (detail.range.label().to_uppercase()) }
                 }
                 div class="panel-body" {
-                    (render_stacked_media_timeline(&detail.daily_stacks, 215))
+                    (render_stacked_media_timeline(
+                        &detail.daily_stacks,
+                        215,
+                        ChartScope {
+                            user_id: Some(&detail.user.user_id),
+                            search: None,
+                        },
+                    ))
                 }
             }
             div class="panel" {
@@ -527,7 +549,7 @@ pub fn render_user_detail(
                 div class="panel-body" style="display:flex; flex-direction:column; gap:14px;" {
                     (render_donut_chart(
                         &detail.play_methods,
-                        &format!("{:.0}%", 100.0 - u.transcode_pct),
+                        &u.transcode_pct.map_or_else(|| "—".to_string(), |p| format!("{:.0}%", 100.0 - p)),
                         "NON-TRANSCODE"
                     ))
                     @if detail.sources.len() > 1 {
@@ -553,7 +575,13 @@ pub fn render_user_detail(
                 }
             }
             div class="panel-body" {
-                (render_calendar_heatmap(&detail.calendar_days))
+                (render_calendar_heatmap(
+                    &detail.calendar_days,
+                    ChartScope {
+                        user_id: Some(&detail.user.user_id),
+                        search: None,
+                    },
+                ))
             }
         }
 

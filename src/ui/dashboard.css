@@ -25,6 +25,8 @@
   :is(.nav-item,.stream,.brand) svg { flex:none; width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round }
   aside { background:#17191c; border-right:1px solid var(--line); padding:24px 12px }
   .brand { padding:0 12px; font-weight:600; font-size:19px; letter-spacing:-.04em; gap:9px }
+  .brand-home { display:flex; align-items:center; gap:9px; color:inherit; text-decoration:none; min-width:0 }
+  .brand-home:hover { color:var(--ink) }
 
   .menu { display:none; margin-left:auto }
   #navigation { margin:32px 0 0; padding:0; list-style:none }
@@ -201,7 +203,8 @@
 
 /* Charts */
 .chart-svg { width: 100%; height: auto; display: block; }
-.hover-col:hover { fill: rgba(255, 255, 255, 0.04); cursor: crosshair; }
+.chart-svg a { cursor: pointer; }
+.hover-col:hover { fill: rgba(255, 255, 255, 0.04); cursor: pointer; }
 .heat-cell { transition: transform 0.08s ease, stroke 0.08s ease; cursor: pointer; }
 .heat-cell:hover { stroke: #f8fafc; stroke-width: 1.2px; }
 .swim-block { cursor: pointer; }
@@ -279,7 +282,7 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .btn-ghost-sm { width: 100%; padding: 5px 8px; font-size: 12px; color: var(--text-muted); background: transparent; }
 .btn-sm { padding: 4px 9px; font-size: 12px; }
 
-input[type="text"], input[type="password"], input[type="number"], input[type="url"], select {
+input[type="text"], input[type="password"], input[type="number"], input[type="url"], input[type="date"], select {
   background: var(--canvas);
   border: 1px solid var(--border-strong);
   color: var(--text-main);
@@ -604,7 +607,8 @@ a:hover,summary:hover { color:var(--accent) }
 summary { cursor:pointer }
 main,section,.panel,.panel-body,.field,form,input,select,.stream summary>* { min-width:0; max-width:100% }
 main { max-width:1536px; overflow-wrap:anywhere }
-aside { position:sticky; top:0; height:100vh; overflow:auto }
+aside { position:sticky; top:0; height:100vh; overflow:auto; display:flex; flex-direction:column }
+aside footer { margin-top:auto; padding:16px 12px 0; border:0 }
 #navigation form { margin:28px 10px 0 }
 .topbar,.topbar-controls,.actions,.stream-actions,.tabs { display:flex; align-items:center; flex-wrap:wrap; gap:12px }
 .topbar { justify-content:space-between }
@@ -638,7 +642,8 @@ input:focus-visible,select:focus-visible {outline:2px solid var(--accent)}
 .key {flex-wrap:wrap}
 figure:not(.count) .sessions, figure.count .hours, figure.count .key {display:none}
 .plot em {font-style:normal}
-.day:hover {background:#ffffff10}
+a.day {color:inherit; text-decoration:none; cursor:pointer}
+.day:hover, a.day:focus-visible {background:#ffffff10}
 .day:first-child span {transform:translateX(-30%)}
 .chart-svg { min-width:620px; max-width:1060px; margin:auto }
 .swimlane-svg,.calendar-svg { min-width:960px;max-width:none }
@@ -662,7 +667,9 @@ figure:not(.count) .sessions, figure.count .hours, figure.count .key {display:no
 .history-filters .form-grid {margin-top:12px}
 .history-filters>.field {flex:1 1 240px}
 @media(max-width:899px) {
-  aside {position:static;height:auto}
+  aside {display:block;position:static;height:auto}
+  aside footer {display:none;padding:8px 12px}
+  aside:has(.menu[aria-expanded=true]) footer {display:block}
   #navigation {margin:8px 0}
   .app-grid {display:block}
   .nav-item,.range-btn,.btn,.menu,.tabs a,summary,.promote-btn {min-height:44px}

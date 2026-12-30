@@ -192,6 +192,7 @@ fn parse_session(server_id: &str, entry: &Value) -> Option<ParsedSessionDto> {
             is_video_direct: Some(!is(&video_decision, "transcode")),
             is_audio_direct: Some(!is(&audio_decision, "transcode")),
         }),
+        messages_unsupported: true,
     })
 }
 

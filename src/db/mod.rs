@@ -9,8 +9,9 @@ use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::models::{
-    DatabaseHealth, ImportReport, LibraryRecord, MediaItemRecord, MediaServer, NewPlaybackSession,
-    ServerKind, TrackedUser, WebhookConfig,
+    DatabaseHealth, ImportReport, LibraryRecord, MIN_TRUSTED_RUNTIME_SECS, MediaItemRecord,
+    MediaServer, MediaType, NewPlaybackSession, OVERLONG_MARGIN_SECS, ServerKind, TrackedUser,
+    WebhookConfig,
 };
 
 #[derive(Clone)]
@@ -30,6 +31,11 @@ pub(crate) struct LiveCheckpoint<'a> {
     pub last_seen_epoch: i64,
     pub state_json: &'a str,
 }
+
+/// Imported sessions far past their title's length. Octistat measures its own live recordings, so
+/// those are left alone.
+const OVERLONG_SQL: &str = "is_demo = 0 AND source NOT LIKE 'live%' AND runtime_secs >= ?1
+    AND duration_secs > runtime_secs + ?2 AND media_type <> ?3";
 
 impl Database {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -470,7 +476,7 @@ impl Database {
             conn.execute(
                 "UPDATE media_servers SET api_key = ?1, last_error = NULL, last_error_at = NULL,
                      consecutive_failures = 0
-                 WHERE id = ?2 AND url = ?3 AND api_key = ?4 AND last_error IS NOT NULL",
+                 WHERE id = ?2 AND url = ?3 AND api_key = ?4",
                 params![key, server.id, server.url, server.api_key],
             )?;
             Ok(())
@@ -906,6 +912,44 @@ impl Database {
             tx.execute("DELETE FROM users WHERE is_demo = 1", [])?;
             tx.commit()?;
             Ok(deleted)
+        })
+    }
+
+    /// Counts saved imports that `repair_overlong_sessions` would shorten.
+    pub fn count_overlong_sessions(&self) -> Result<usize> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM playback_sessions WHERE {OVERLONG_SQL}"),
+                params![
+                    MIN_TRUSTED_RUNTIME_SECS,
+                    OVERLONG_MARGIN_SECS,
+                    MediaType::LiveTv.as_str()
+                ],
+                |r| r.get(0),
+            )?;
+            Ok(count as usize)
+        })
+    }
+
+    /// Applies the import limit (`NewPlaybackSession::limit_overlong`) to sessions saved earlier.
+    /// Fingerprints stay the same, so importing the original file again adds nothing.
+    pub fn repair_overlong_sessions(&self) -> Result<usize> {
+        self.with_conn(|conn| {
+            let end = "MIN(ended_epoch, started_epoch + runtime_secs + MAX(paused_secs, 0))";
+            Ok(conn.execute(
+                &format!(
+                    "UPDATE playback_sessions SET
+                         duration_secs = runtime_secs,
+                         ended_epoch = {end},
+                         ended_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', {end}, 'unixepoch')
+                     WHERE {OVERLONG_SQL}"
+                ),
+                params![
+                    MIN_TRUSTED_RUNTIME_SECS,
+                    OVERLONG_MARGIN_SECS,
+                    MediaType::LiveTv.as_str()
+                ],
+            )?)
         })
     }
 

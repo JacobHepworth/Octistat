@@ -1,7 +1,7 @@
 use maud::{Markup, html};
 
 use crate::charts::{
-    fmt_duration_short, genre_breakdown, render_calendar_heatmap,
+    ChartScope, fmt_duration_short, genre_breakdown, history_period_href, render_calendar_heatmap,
     render_concurrency_bandwidth_chart, render_donut_chart, render_horizontal_bars,
     render_polar_clock_24h, render_sparkline, render_weekday_hour_heatmap,
 };
@@ -10,6 +10,7 @@ use crate::models::{
     is_plex_product,
 };
 use crate::ui::layout::{fmt_bytes, fmt_int};
+use crate::ui::users::transcode_pill;
 
 fn stream(s: &ActiveStream) -> Markup {
     let pct = (s.runtime_secs > 0)
@@ -67,7 +68,7 @@ fn stream(s: &ActiveStream) -> Markup {
                             form method="post" action="/api/v1/streams/message" style="display:flex; gap:4px; flex:1;" {
                                 input type="hidden" name="server_id" value=(s.server_id);
                                 input type="hidden" name="session_id" value=(s.jellyfin_session_id);
-                                input type="text" name="text" aria-label="Message" placeholder="Message on screen" required style="padding:3px 7px; font-size:12px; flex:1;";
+                                input type="text" name="text" aria-label="Message" placeholder=(if s.messages_unsupported {"This player may not show messages"} else {"Message on screen"}) required style="padding:3px 7px; font-size:12px; flex:1;";
                                 button type="submit" class="btn btn-sm" { "Send" }
                             }
                         }
@@ -116,7 +117,7 @@ fn daily(data: &OverviewAnalytics) -> Markup {
                 span style="--color:var(--audio)" {"Audio"}
                 @if days.iter().any(|d|d.other_secs>0) { span style="--color:#c3b4d6" {"Other"} }
             }
-            div class="plot" aria-hidden="true" {
+            div class="plot" {
                 @for i in 0..=3 {
                     div class="gridline" style=(format!("bottom:{}%",i as f64*100./3.)) {
                         span { em class="hours" {(i as f64*step) " h"} em class="sessions" {(i as f64*count_step)} }
@@ -124,7 +125,8 @@ fn daily(data: &OverviewAnalytics) -> Markup {
                 }
                 div class="series" {
                     @for (idx,d) in days.iter().enumerate() {
-                        div class="day" data-tip=(format!("{} · {} · {} sessions",d.date,fmt_duration_short(d.total_secs()),d.play_count)) {
+                        @let tip = format!("{} · {} · {} sessions",d.date,fmt_duration_short(d.total_secs()),d.play_count);
+                        a class="day" href=(history_period_href(d.date, monthly, ChartScope::default())) data-tip=(tip) aria-label=(tip) {
                             @for (v,color) in [(d.episode_secs,"var(--tv)"),(d.movie_secs,"var(--film)"),(d.audio_secs,"var(--audio)"),(d.other_secs,"#c3b4d6")] {
                                 @if v>0 { i class="hours" style=(format!("--color:{color};height:{}%",v as f64/(108.*step))) {} }
                             }
@@ -140,7 +142,7 @@ fn daily(data: &OverviewAnalytics) -> Markup {
                 summary {"Daily values"}
                 div class="table-scroll" { table class="data-table" {
                     thead { tr { @for h in [if monthly {"Month (UTC)"} else {"Date (UTC)"},"TV","Movies","Audio","Other","Total time","Sessions"] { th {(h)} } } }
-                    tbody { @for d in days { tr { td {(if monthly { d.date.format("%Y-%m").to_string() } else { d.date.to_string() })} @for secs in [d.episode_secs,d.movie_secs,d.audio_secs,d.other_secs,d.total_secs()] {
+                    tbody { @for d in days { tr { td { a class="row-link" href=(history_period_href(d.date, monthly, ChartScope::default())) {(if monthly { d.date.format("%Y-%m").to_string() } else { d.date.to_string() })} } @for secs in [d.episode_secs,d.movie_secs,d.audio_secs,d.other_secs,d.total_secs()] {
                         td {(format!("{}:{:02}:{:02}",secs/3600,secs/60%60,secs%60))}
                     } td {(d.play_count)} } } }
                 }}
@@ -350,7 +352,7 @@ pub fn render_overview(
                             th { "Plays" }
                             th { "Media Split" }
                             th { "Transcode %" }
-                            th { "Peak Hr" }
+                            th title="Local time on the Octistat server" { "Peak Hr (local)" }
                             th { "Primary Client / Device" }
                             th { "14-Day Trend" }
                             th { "Last Watched" }
@@ -380,9 +382,7 @@ pub fn render_overview(
                                     }
                                 }
                                 td class="mono" {
-                                    span class=(if u.transcode_pct > 40.0 { "pill pill-rose" } else if u.transcode_pct > 15.0 { "pill pill-amber" } else { "pill pill-emerald" }) {
-                                        (format!("{:.0}%", u.transcode_pct))
-                                    }
+                                    (transcode_pill(u.transcode_pct))
                                 }
                                 td class="mono" { (format!("{:02}:00", u.peak_hour)) }
                                 td style="color:var(--text-muted);" { (u.top_client) " · " (u.top_device) }
@@ -478,7 +478,7 @@ pub fn render_overview(
                 span class="panel-sub mono" { "Last 365 days" }
             }
             div class="panel-body" {
-                (render_calendar_heatmap(&data.calendar_days))
+                (render_calendar_heatmap(&data.calendar_days, ChartScope::default()))
             }
         }
 

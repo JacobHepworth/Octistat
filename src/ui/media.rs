@@ -1,7 +1,7 @@
 use maud::{Markup, html};
 
 use crate::charts::{
-    fmt_duration_short, fmt_hours_decimal, render_donut_chart, render_horizontal_bars,
+    ChartScope, fmt_duration_short, fmt_hours_decimal, render_donut_chart, render_horizontal_bars,
     render_stacked_media_timeline,
 };
 use crate::models::MediaTitleDossier;
@@ -65,7 +65,14 @@ pub fn render_media_dossier_page(d: &MediaTitleDossier) -> Markup {
                     span class="panel-sub mono" { (d.range.label().to_uppercase()) }
                 }
                 div class="panel-body" {
-                    (render_stacked_media_timeline(&d.daily_stacks, 215))
+                    (render_stacked_media_timeline(
+                        &d.daily_stacks,
+                        215,
+                        ChartScope {
+                            user_id: None,
+                            search: Some(&d.title),
+                        },
+                    ))
                 }
             }
             div class="panel" {

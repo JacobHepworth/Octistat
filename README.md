@@ -57,7 +57,7 @@ Open [Overview](http://127.0.0.1:8097/). This command disables sign-in for the l
 
 1. On the setup page, open **Set up a local administrator instead** and create an account. Plex accounts live on plex.tv, so they cannot sign in to Octistat. Skip this step if you already have an administrator.
 2. Find your server's `X-Plex-Token` with [Plex's instructions](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/). Use the server owner's token.
-3. Under **Imports & servers → Server connections**, enter the server URL, such as `http://192.168.1.10:32400`, and the token. Choose **Plex** or leave **Auto-Detect** selected.
+3. Under **Settings → Server connections**, enter the server URL, such as `http://192.168.1.10:32400`, and the token. Choose **Plex** or leave **Auto-Detect** selected.
 
 Octistat then records live Plex streams alongside your other servers, including progress, pauses, play method, codecs, bitrate, transcode speed, client, and address. It also syncs accounts, libraries, and genres.
 
@@ -77,7 +77,7 @@ A few things work differently on Plex:
 | Libraries | Compare collections and open a title to review viewers, episode retention, and playback history. |
 | Network | Review bandwidth, local and remote traffic, client devices, and transcode causes. |
 | History | Search sessions, filter by viewer, media, method, or source, and expand a row for original account and device details. |
-| Imports & servers | Connect servers, configure viewer access, manage imports, set up webhooks and API keys, and download SQLite snapshots. |
+| Settings | Connect servers, configure viewer access, manage imports, set up webhooks and API keys, and download SQLite snapshots. |
 
 ### Viewing preferences
 
@@ -97,12 +97,13 @@ Time ranges use rolling windows. Daily charts use UTC dates and can omit a parti
 
 ## Import history
 
-Choose **Imports & servers → Import history**. Select or drop one or more files, review account matching, then run the import.
+Choose **Settings → Import history**. Select or drop one or more files, review account matching, then run the import.
 
 | Source | Formats |
 | --- | --- |
 | Jellystat | JSON, JSONL, SQLite BAC, PostgreSQL SQL dumps |
 | Tautulli | SQLite database, CSV history, JSON exports |
+| Plex | Library database, `com.plexapp.plugins.library.db`, for history Tautulli is missing |
 | Jellyfin Playback Reporting | CSV or TSV, or pull from a connected server with the plugin installed |
 
 For large files, use the CLI with the intended database path.
@@ -111,6 +112,21 @@ For large files, use the CLI with the intended database path.
 cargo run --release --locked -- --db octistat.db import backups/tautulli.db
 cargo run --release --locked -- --db octistat.db import backups/jellystat.json --no-auto-match
 ```
+
+### Filling gaps from Plex
+
+Plex keeps its own watch history and daily watch totals, even for periods Tautulli missed. Import Tautulli first if you have it, then upload `com.plexapp.plugins.library.db` or a ZIP of it. The file is in Plex's `Plug-in Support/Databases` folder. Use a copy, preferably one of Plex's dated backups, and keep it private because it contains account details. Uploads can be up to 1 GiB.
+
+- Octistat only fills stretches of 30 days or more with no recorded sessions for that Plex account.
+- Plex records when a title was finished, not when it started. Start times are estimated from the title's length and scaled down to fit Plex's daily totals.
+- Titles marked as watched in bulk, or on days without watch time, are skipped. Titles that were started but not finished are not included, and neither is music.
+- Rebuilt plays show **Plex watch history (estimated)** as the client and always list Direct Play. Search History for `estimated` to review them. They are left out of each viewer's main client and transcode share.
+
+The import log lists what was skipped and why.
+
+### Overlong sessions
+
+Tautulli sometimes leaves a session open for hours or months after playback ends. Imports shorten any session that runs more than an hour past its title's length to that length, and the import log says how many. If older imports contain such sessions, **Settings → Database** shows a repair button. Download a snapshot first, because the repair can't be undone. Sessions Octistat recorded itself are never changed.
 
 Use **Users → Match accounts** to review suggested links, drag or select an account and its destination, then save. Original usernames and IDs are retained. Reimporting the same sessions skips duplicates.
 
@@ -127,7 +143,7 @@ To start recording before anyone opens the dashboard, pass one URL and API key p
 | Jellyfin | `JELLYFIN_URL` | `JELLYFIN_API_KEY` |
 | Plex | `PLEX_URL` | `PLEX_TOKEN` |
 
-Use the server base URL, including any reverse proxy path. Set `OCTISTAT_SERVER_NAME` for a custom label and `OCTISTAT_POLL_INTERVAL` for a polling interval in seconds. The default is 5 seconds and the allowed range is 2–120.
+Use the server base URL, including any reverse proxy path. Set `OCTISTAT_SERVER_NAME` for a custom label and `OCTISTAT_POLL_INTERVAL` for a polling interval in seconds. The default is 5 seconds and the allowed range is 2–120. Set `TZ`, for example `America/Denver`, to show each viewer's peak hour in your time zone. Charts and history dates use UTC.
 
 Each boot updates and enables the matching URL, so an environment key replaces any key saved in the dashboard. Remove the bootstrap settings after the first boot if you want later dashboard changes to persist. Sign in at `/login` with a Jellyfin or Ferrofin administrator account. With only Plex connected, recording starts right away, and you create a local administrator at `/setup` with the token from the server logs. Keep API keys out of source control.
 
@@ -135,16 +151,16 @@ For interactive Jellyfin or Ferrofin setup, leaving the API key blank lets Octis
 
 ### Checking capture
 
-Unauthenticated `GET /api/v1/health` returns only `status` and `setup_required`. An administrator session or `X-Octistat-Key` receives process and database health separately from `recording`. A recorder is active when the supervisor heartbeat is at most 30 seconds old and at least one enabled server has polled successfully with no current error. A server awaiting its first poll counts only toward `enabled_servers`. Zero active streams can mean nobody is watching. Check `errored_servers` for partial outages and open **Imports & servers** for details.
+Unauthenticated `GET /api/v1/health` returns only `status` and `setup_required`. An administrator session or `X-Octistat-Key` receives process and database health separately from `recording`. A recorder is active when the supervisor heartbeat is at most 30 seconds old and at least one enabled server has polled successfully with no current error. A server awaiting its first poll counts only toward `enabled_servers`. Zero active streams can mean nobody is watching. Check `errored_servers` for partial outages and open **Settings** for details.
 
 Octistat checkpoints live playback to SQLite on each poll, updates history during playback, and flushes checkpoints on Ctrl+C or SIGTERM. Keep the `/data` volume across container replacements.
 
 ## Backups and access
 
-- Download a SQLite snapshot under **Imports & servers → Database** for a complete backup. Treat snapshots, server keys, webhook URLs, user history, and exports as private.
+- Download a SQLite snapshot under **Settings → Database** for a complete backup. Treat snapshots, server keys, webhook URLs, user history, and exports as private.
 - History CSV and JSON exports contain up to 5,000 sessions independent of page filters. JSON includes users and account links. Keep a database snapshot for recovery.
 - Complete setup on a trusted network before making the dashboard reachable. Setup requires the one-time token from the server logs. Local administrator passwords must be at least 12 characters.
-- Sign in at `/login`. Failed sign-in attempts are rate-limited. Viewer timeline login stays off until an administrator enables it. Automation can use `X-Octistat-Key`.
+- Sign in at `/login`. Failed sign-in attempts are rate-limited. Jellyfin and Ferrofin administrators see the whole server. Other accounts see only their own timeline, history and exports. To limit sign-in to administrators, turn off **User Personal Timeline Login** under Settings, which also ends open viewer sessions. Automation can use `X-Octistat-Key`.
 - Put HTTPS in front of any public URL. Set `OCTISTAT_TRUST_PROXY=1` when a reverse proxy supplies `X-Forwarded-Proto` and `X-Forwarded-For`. Set `OCTISTAT_SECURE_COOKIES=1` to always mark the session cookie `Secure`. Do not publish raw port `8097` to the internet, and never set `OCTISTAT_NO_AUTH` on a reachable instance.
 
 ## Development

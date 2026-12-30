@@ -14,6 +14,7 @@ use axum::{
     },
     routing::{get, post},
 };
+use chrono::NaiveDate;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio_stream::wrappers::BroadcastStream;
@@ -26,7 +27,7 @@ use crate::auth::{
 use crate::db::Database;
 use crate::db::queries::HistoryFilter;
 use crate::demo::seed_demo_data;
-use crate::importer::{ImportOptions, import_bytes};
+use crate::importer::{ImportOptions, MAX_IMPORT_BYTES, import_bytes};
 use crate::models::{
     BatchIdentityChanges, MediaServer, MediaType, ServerKind, TimeRange, WebhookConfig,
 };
@@ -34,7 +35,7 @@ use crate::security::{
     CookieSecureMode, LoginGuard, apply_security_headers, client_key, connect_addr,
     cookie_should_be_secure, request_is_https, setup_token_matches, validate_outbound_http_url,
 };
-use crate::sync::TelemetryEngine;
+use crate::sync::{MessageDelivery, TelemetryEngine};
 use crate::ui::{
     auth_pages::{render_login_page, render_setup_page},
     history::render_history_page,
@@ -146,6 +147,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tokens/create", post(action_create_token))
         .route("/api/v1/tokens/delete", post(action_delete_token))
         .route("/api/v1/db/optimize", post(action_optimize_db))
+        .route("/api/v1/db/repair-sessions", post(action_repair_sessions))
         .route("/api/v1/demo/seed", post(action_seed_demo))
         .route("/api/v1/demo/purge", post(action_purge_demo))
         .route("/api/v1/events", get(api_sse_events))
@@ -154,8 +156,8 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             auth_gate_middleware,
         ))
-        // Support large 512 MB Jellystat .bac/.jsonl/.sql & Tautulli tautulli.db SQLite uploads
-        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+        // Support large Jellystat, Tautulli and Plex library database uploads
+        .layer(DefaultBodyLimit::max(MAX_IMPORT_BYTES))
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -231,14 +233,21 @@ fn login_locked_response(retry_after: u64) -> Response {
         .into_response()
 }
 
-fn request_is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+/// The user a request is restricted to, or `None` for administrators, API keys and no-auth mode.
+fn viewer_scope(ext: &axum::http::Extensions) -> Option<String> {
+    ext.get::<AuthPrincipal>()
+        .filter(|p| p.role != AuthRole::Admin)
+        .map(|p| p.scoped_user_id.clone().unwrap_or_default())
+}
+
+fn request_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
     if let Some(tok) = extract_cookie(headers, SESSION_COOKIE_NAME)
         && state
             .db
             .validate_session_principal(&tok)
             .ok()
             .flatten()
-            .is_some()
+            .is_some_and(|p| p.role == AuthRole::Admin)
     {
         return true;
     }
@@ -401,7 +410,7 @@ async fn action_setup_media_server(
     // Identify Plex first so a password is never posted to a server that cannot check it.
     if state.engine.probe_plex(&form.server_url).await.is_ok() {
         return Ok(setup_redirect(
-            "/setup?error=Plex%20servers%20cannot%20verify%20sign-ins.%20Set%20up%20a%20local%20administrator%20below%2C%20then%20add%20Plex%20under%20Imports%20%26%20servers.",
+            "/setup?error=Plex%20servers%20cannot%20verify%20sign-ins.%20Set%20up%20a%20local%20administrator%20below%2C%20then%20add%20Plex%20under%20Settings.",
             form.setup_token.as_deref(),
         )
         .into_response());
@@ -499,88 +508,38 @@ async fn action_login(
         return Ok(login_locked_response(retry));
     }
 
-    // 1. Try authenticating against configured Ferrofin / Jellyfin servers first!
+    // 1. Try authenticating against configured Ferrofin / Jellyfin servers first! Administrator
+    //    access on any server wins, so a viewer match only counts once every server was tried.
     let servers = state.db.list_servers()?;
-    let allow_viewers = state.db.allow_viewer_login()?;
-    let mut viewer_denied = false;
+    let mut viewer_match = None;
 
     for srv in servers.iter().filter(|s| !s.is_plex()) {
-        if let Ok(auth_res) = state
+        let Ok(auth_res) = state
             .engine
             .authenticate_by_name(&srv.url, &form.username, &form.password)
             .await
-        {
-            if !auth_res.is_admin && !allow_viewers {
-                viewer_denied = true;
-                continue;
-            }
-
-            // Ensure this authenticated Ferrofin/Jellyfin user exists in `users` table
-            let origin = if srv
-                .detected_product
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains("ferrofin")
-                || srv.kind == ServerKind::Ferrofin
-            {
-                "ferrofin"
-            } else {
-                "jellyfin"
-            };
-            let _ = state.db.upsert_user(&crate::models::TrackedUser {
-                user_id: auth_res.user_id.clone(),
-                server_id: auth_res.server_id.unwrap_or_else(|| srv.id.clone()),
-                username: auth_res.username.clone(),
-                friendly_name: None,
-                email: None,
-                origin: origin.to_string(),
-                is_current_server_user: true,
-                is_admin: auth_res.is_admin,
-                is_active: true,
-                merged_into: None,
-                created_at: chrono::Utc::now(),
-                last_seen_at: Some(chrono::Utc::now()),
-                is_demo: false,
-            });
-
-            // If the server had a stale token error (e.g., 401), refresh its token when an admin signs in!
-            if auth_res.is_admin && srv.last_error.is_some() {
-                let key = state
-                    .engine
-                    .try_provision_permanent_api_key(&srv.url, &auth_res.access_token)
-                    .await
-                    .unwrap_or(auth_res.access_token);
-                state.db.refresh_server_key(srv, &key)?;
-                state.engine.notify_servers_changed();
-            }
-
-            let session_tok = state.db.create_media_sso_session(
-                &auth_res.username,
-                &auth_res.user_id,
-                auth_res.is_admin,
-                origin,
-            )?;
-            state.login_guard.record_success(&client);
-            let cookie = session_cookie(&state, &req_headers, &session_tok, 30 * 86_400);
-            let mut headers = HeaderMap::new();
-            headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
-
-            let dest = if auth_res.is_admin {
-                "/".to_string()
-            } else {
-                format!("/users/{}", url_enc(&auth_res.user_id))
-            };
-            return Ok((headers, Redirect::to(&dest)).into_response());
+        else {
+            continue;
+        };
+        if !auth_res.is_admin {
+            viewer_match.get_or_insert((srv, auth_res));
+            continue;
         }
-    }
 
-    if viewer_denied {
-        state.login_guard.record_failure(&client);
-        return Ok(Redirect::to(
-            "/login?error=Administrator%20account%20required%20(personal%20viewer%20login%20is%20disabled)",
-        )
-        .into_response());
+        // Signing in can revoke an earlier token issued to the same user and device, including
+        // the one saved for recording, so check it even when no poll has failed yet.
+        if srv.last_error.is_some() || state.engine.saved_key_rejected(srv).await {
+            let key = state
+                .engine
+                .try_provision_permanent_api_key(&srv.url, &auth_res.access_token)
+                .await
+                .unwrap_or_else(|| auth_res.access_token.clone());
+            state.db.refresh_server_key(srv, &key)?;
+            state.engine.notify_servers_changed();
+        }
+        let token = start_media_session(&state, srv, &auth_res)?;
+        state.login_guard.record_success(&client);
+        return Ok(signed_in_response(&state, &req_headers, &token, "/"));
     }
 
     // 2. Fallback to local Statfin admin account (if created or if media server is offline)
@@ -589,10 +548,22 @@ async fn action_login(
         .authenticate_local_admin(&form.username, &form.password)?
     {
         state.login_guard.record_success(&client);
-        let cookie = session_cookie(&state, &req_headers, &token, 30 * 86_400);
-        let mut headers = HeaderMap::new();
-        headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
-        return Ok((headers, Redirect::to("/")).into_response());
+        return Ok(signed_in_response(&state, &req_headers, &token, "/"));
+    }
+
+    // 3. Everyone else opens their own timeline
+    if let Some((srv, auth_res)) = viewer_match {
+        if !state.db.allow_viewer_login()? {
+            state.login_guard.record_failure(&client);
+            return Ok(Redirect::to(
+                "/login?error=Administrator%20account%20required%20(personal%20viewer%20login%20is%20disabled)",
+            )
+            .into_response());
+        }
+        let token = start_media_session(&state, srv, &auth_res)?;
+        state.login_guard.record_success(&client);
+        let dest = format!("/users/{}", url_enc(&auth_res.user_id));
+        return Ok(signed_in_response(&state, &req_headers, &token, &dest));
     }
 
     state.login_guard.record_failure(&client);
@@ -600,6 +571,59 @@ async fn action_login(
         Redirect::to("/login?error=Invalid%20Ferrofin%20%2F%20Jellyfin%20or%20admin%20credentials")
             .into_response(),
     )
+}
+
+/// Records a verified Ferrofin / Jellyfin account in `users` and opens a session for it.
+fn start_media_session(
+    state: &AppState,
+    srv: &MediaServer,
+    auth_res: &crate::sync::MediaAuthResult,
+) -> anyhow::Result<String> {
+    let origin = if srv
+        .detected_product
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("ferrofin")
+        || srv.kind == ServerKind::Ferrofin
+    {
+        "ferrofin"
+    } else {
+        "jellyfin"
+    };
+    let _ = state.db.upsert_user(&crate::models::TrackedUser {
+        user_id: auth_res.user_id.clone(),
+        server_id: auth_res.server_id.clone().unwrap_or_else(|| srv.id.clone()),
+        username: auth_res.username.clone(),
+        friendly_name: None,
+        email: None,
+        origin: origin.to_string(),
+        is_current_server_user: true,
+        is_admin: auth_res.is_admin,
+        is_active: true,
+        merged_into: None,
+        created_at: chrono::Utc::now(),
+        last_seen_at: Some(chrono::Utc::now()),
+        is_demo: false,
+    });
+    state.db.create_media_sso_session(
+        &auth_res.username,
+        &auth_res.user_id,
+        auth_res.is_admin,
+        origin,
+    )
+}
+
+fn signed_in_response(
+    state: &AppState,
+    req_headers: &HeaderMap,
+    token: &str,
+    dest: &str,
+) -> Response {
+    let cookie = session_cookie(state, req_headers, token, 30 * 86_400);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SET_COOKIE, cookie.parse().unwrap());
+    (headers, Redirect::to(dest)).into_response()
 }
 
 async fn action_toggle_viewer_login(State(state): State<AppState>) -> Result<Redirect, AppError> {
@@ -705,9 +729,7 @@ async fn page_user_detail(
         )
             .into_response());
     };
-    let is_admin_view = req_ext
-        .get::<AuthPrincipal>()
-        .is_none_or(|p| p.role == AuthRole::Admin);
+    let is_admin_view = viewer_scope(&req_ext).is_none();
     let canonical = state.db.list_canonical_users()?;
     let health = state.db.health()?;
     let servers = state.db.list_servers()?;
@@ -836,17 +858,32 @@ struct HistoryQuery {
     source: Option<String>,
     q: Option<String>,
     range: Option<String>,
+    date: Option<String>,
+    month: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     flash: Option<String>,
 }
 
+fn parse_history_date(raw: Option<&str>) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(raw?.trim(), "%Y-%m-%d").ok()
+}
+
+fn parse_history_month(raw: Option<&str>) -> Option<NaiveDate> {
+    let raw = raw?.trim();
+    NaiveDate::parse_from_str(&format!("{raw}-01"), "%Y-%m-%d").ok()
+}
+
 async fn page_history(
     State(state): State<AppState>,
     Query(hq): Query<HistoryQuery>,
+    req_ext: axum::http::Extensions,
 ) -> Result<Html<String>, AppError> {
+    let only_user_id = viewer_scope(&req_ext);
+    let is_admin_view = only_user_id.is_none();
     let filter = HistoryFilter {
-        user_id: hq.user_id,
+        user_id: hq.user_id.filter(|_| is_admin_view),
+        only_user_id,
         media_type: hq.media_type,
         play_method: hq.play_method,
         source: hq.source,
@@ -857,16 +894,22 @@ async fn page_history(
                 .map(|r| TimeRange::from_param(Some(r)))
                 .unwrap_or(TimeRange::All),
         ),
+        date: parse_history_date(hq.date.as_deref()),
+        month: parse_history_month(hq.month.as_deref()),
         limit: hq.limit.unwrap_or(50).clamp(10, 250),
         offset: hq.offset.unwrap_or(0),
     };
     let (sessions, total) = state.db.query_history(&filter)?;
-    let users = state.db.list_canonical_users()?;
+    let users = if is_admin_view {
+        state.db.list_canonical_users()?
+    } else {
+        Vec::new()
+    };
     let health = state.db.health()?;
     let servers = state.db.list_servers()?;
     let range = filter.range.unwrap_or(TimeRange::All);
 
-    let body = render_history_page(&sessions, total, &users, &filter);
+    let body = render_history_page(&sessions, total, &users, &filter, is_admin_view);
     let markup = render_shell(
         &PageShell {
             title: "History",
@@ -875,7 +918,7 @@ async fn page_history(
             range_base_path: "/history",
             show_range_picker: health.total_sessions > 0,
             health: &health,
-            servers: Some(&servers),
+            servers: is_admin_view.then_some(&servers),
             recorder_alive: state.engine.recorder_loop_alive(),
             flash: hq.flash.as_deref(),
         },
@@ -904,10 +947,11 @@ async fn page_import(
         &webhooks,
         &api_tokens,
         allow_viewers,
+        state.db.count_overlong_sessions()?,
     );
     let markup = render_shell(
         &PageShell {
-            title: "Imports & servers",
+            title: "Settings",
             active_tab: NavTab::Import,
             range: TimeRange::Days30,
             range_base_path: "/import",
@@ -931,7 +975,7 @@ async fn api_health(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let has_admin = state.db.has_admin_account()?;
-    if state.require_auth && !request_is_authenticated(&state, &headers) {
+    if state.require_auth && !request_is_admin(&state, &headers) {
         return Ok(Json(serde_json::json!({
             "status": "ok",
             "setup_required": !has_admin,
@@ -1224,7 +1268,7 @@ async fn action_import_upload(
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed reading upload stream: {e}"))?;
             if !data.is_empty() {
-                files.push((fname, data.to_vec()));
+                files.push((fname, data.into()));
             }
         } else if name == "override_server_id" {
             if let Ok(txt) = field.text().await {
@@ -1326,8 +1370,12 @@ async fn api_import_json_raw(
     Ok(Json(report))
 }
 
-async fn export_history_csv(State(state): State<AppState>) -> Result<Response, AppError> {
+async fn export_history_csv(
+    State(state): State<AppState>,
+    req_ext: axum::http::Extensions,
+) -> Result<Response, AppError> {
     let (sessions, _) = state.db.query_history(&HistoryFilter {
+        only_user_id: viewer_scope(&req_ext),
         limit: 5000,
         ..Default::default()
     })?;
@@ -1375,13 +1423,22 @@ async fn export_history_csv(State(state): State<AppState>) -> Result<Response, A
     Ok((headers, csv).into_response())
 }
 
-async fn export_history_json(State(state): State<AppState>) -> Result<Response, AppError> {
+async fn export_history_json(
+    State(state): State<AppState>,
+    req_ext: axum::http::Extensions,
+) -> Result<Response, AppError> {
+    let scope = viewer_scope(&req_ext);
     let (sessions, _) = state.db.query_history(&HistoryFilter {
+        only_user_id: scope.clone(),
         limit: 5000,
         ..Default::default()
     })?;
-    let users = state.db.list_all_users()?;
-    let links = state.db.list_user_identity_links()?;
+    let mut users = state.db.list_all_users()?;
+    let mut links = state.db.list_user_identity_links()?;
+    if let Some(uid) = &scope {
+        users.retain(|u| u.user_id == *uid || u.merged_into.as_ref() == Some(uid));
+        links.retain(|l| l.target_user_id == *uid);
+    }
     let payload = serde_json::to_string_pretty(&serde_json::json!({
         "exported_by": "octistat",
         "version": env!("CARGO_PKG_VERSION"),
@@ -1630,7 +1687,20 @@ async fn action_message_stream(
             .send_stream_message(&srv, &form.session_id, "Octistat Admin", &msg)
             .await
         {
-            Ok(()) => return Ok(redirect_with_flash("/", "Delivered OSD message to stream")),
+            Ok(delivery) => {
+                return Ok(redirect_with_flash(
+                    "/",
+                    match delivery {
+                        MessageDelivery::Sent => "Message sent to player",
+                        MessageDelivery::NotConnected => {
+                            "Message probably not shown: the player is not connected for messages right now"
+                        }
+                        MessageDelivery::Unsupported => {
+                            "Message probably not shown: this player app does not support on-screen messages"
+                        }
+                    },
+                ));
+            }
             Err(e) => return Ok(redirect_with_flash("/", &format!("Message failed: {e}"))),
         }
     }
@@ -1739,6 +1809,14 @@ async fn action_optimize_db(State(state): State<AppState>) -> Result<Redirect, A
     Ok(redirect_with_flash(
         "/import",
         "Checkpointed WAL journal, ran query planner ANALYZE, and compacted SQLite storage",
+    ))
+}
+
+async fn action_repair_sessions(State(state): State<AppState>) -> Result<Redirect, AppError> {
+    let repaired = state.db.repair_overlong_sessions()?;
+    Ok(redirect_with_flash(
+        "/import",
+        &format!("Shortened {repaired} overlong imported sessions to their title's length"),
     ))
 }
 

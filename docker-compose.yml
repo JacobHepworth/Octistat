@@ -9,6 +9,7 @@ services:
     environment:
       - OCTISTAT_DB=/data/octistat.db
       - OCTISTAT_BIND=0.0.0.0:8097
+      - TZ
       - OCTISTAT_SERVER_URL
       - OCTISTAT_API_KEY
       - OCTISTAT_SERVER_NAME

@@ -599,7 +599,8 @@ async fn test_in_process_mock_ferrofin_sync_and_dashboard_routes() {
 
     for (uri, expected_marker) in [
         ("/?range=30d", "calendar-svg"),
-        ("/users?range=30d", "dnd-board"),
+        ("/users?range=30d", "users-table"),
+        ("/import", "dnd-board"),
         ("/api/v1/users/patchbay", "\"columns\""),
         ("/users/demo%3Ausr_jacob?range=90d&days=35", "swimlane-svg"),
         ("/libraries?range=30d", "Cinema 4K"),
@@ -632,12 +633,19 @@ async fn test_in_process_mock_ferrofin_sync_and_dashboard_routes() {
             for marker in [
                 "id=\"customize\"",
                 "id=\"home-settings\"",
+                "id=\"section-options\"",
                 "octistat.overview.v1",
                 "Genre mix by viewer",
                 "/partials/live",
                 "EventSource",
             ] {
                 assert!(body_txt.contains(marker), "Missing {marker}");
+            }
+        }
+        if uri.starts_with("/users") {
+            // Account matching lives only in Settings.
+            for marker in ["dnd-merger-panel", "/api/v1/users/link", "Match accounts"] {
+                assert!(!body_txt.contains(marker), "{uri} contains {marker}");
             }
         }
         assert!(

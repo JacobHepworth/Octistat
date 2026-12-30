@@ -73,15 +73,15 @@ A few things work differently on Plex:
 | Page | What you can do |
 | --- | --- |
 | Overview | Expand a stream for playback details, switch between daily hours and session counts, and inspect peak load. |
-| Users | Compare viewers, match imported accounts, and inspect a viewer’s timeline, habits, and preferences. |
+| Users | Compare viewers and inspect a viewer’s timeline, habits, and preferences. |
 | Libraries | Compare collections and open a title to review viewers, episode retention, and playback history. |
 | Network | Review bandwidth, local and remote traffic, client devices, and transcode causes. |
 | History | Search sessions, filter by viewer, media, method, or source, and expand a row for original account and device details. |
-| Settings | Connect servers, configure viewer access, manage imports, set up webhooks and API keys, and download SQLite snapshots. |
+| Settings | Connect servers, configure viewer access, manage imports, match imported accounts, set up webhooks and API keys, and download SQLite snapshots. |
 
 ### Viewing preferences
 
-On **Overview**, select **Customize** to choose from ten activity metrics, toggle stream details and sparklines, or hide and reorder sections, including **Genre mix by viewer**. **Show all** restores every field, **Compact** keeps the essentials, and **Reset to defaults** restores the original layout. Select **Save layout** to remember your choices in this browser across date ranges. People sharing a browser profile on the same site share this layout. Only layout settings are saved in browser storage.
+On **Overview**, select **Customize** to choose from ten activity metrics, toggle stream details and sparklines, or hide sections, including **Genre mix by viewer**. Drag section cards to reorder them, or drop one on the side of another to show the two side by side on wide screens. **Show all** restores every field, **Compact** keeps the essentials, and **Reset to defaults** restores the original layout. Select **Save layout** to remember your choices in this browser across date ranges. People sharing a browser profile on the same site share this layout. Only layout settings are saved in browser storage.
 
 **All** and **Last 12 Months** include the full selected history. When **All** covers more than 180 days, the activity chart groups watch time by month so earlier years stay visible. The Now playing panel refreshes as streams start, pause, or stop.
 
@@ -128,7 +128,7 @@ The import log lists what was skipped and why.
 
 Tautulli sometimes leaves a session open for hours or months after playback ends. Imports shorten any session that runs more than an hour past its title's length to that length, and the import log says how many. If older imports contain such sessions, **Settings → Database** shows a repair button. Download a snapshot first, because the repair can't be undone. Sessions Octistat recorded itself are never changed.
 
-Use **Users → Match accounts** to review suggested links, drag or select an account and its destination, then save. Original usernames and IDs are retained. Reimporting the same sessions skips duplicates.
+Use **Settings → Match accounts** to review suggested links, drag or select an account and its destination, then save. Original usernames and IDs are retained. Reimporting the same sessions skips duplicates.
 
 ## Recording and configuration
 

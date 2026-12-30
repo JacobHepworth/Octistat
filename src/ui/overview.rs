@@ -264,7 +264,7 @@ pub fn render_overview(
                     button type="button" class="btn" id="close-settings" {"Cancel"}
                 }
                 div class="settings-body" {
-                    p class="sub" {"Choose what to show and move sections up or down. Saved in this browser."}
+                    p class="sub" {"Choose what to show and drag sections into place. Saved in this browser."}
                     div class="actions" {
                         button type="button" class="btn" id="show-all" {"Show all"}
                         button type="button" class="btn" id="compact" {"Compact"}
@@ -275,7 +275,9 @@ pub fn render_overview(
                     h3 {"Stream details and trends"}
                     div id="field-options" class="options" {}
                     h3 {"Sections"}
+                    p class="sub" id="section-help" {"Drag a card onto the side of another to put them side by side, or between rows for full width. With the keyboard, use the arrow keys on a card’s handle. Pairs stack on narrow screens."}
                     div id="section-options" {}
+                    p class="sub" id="section-status" role="status" {}
                 }
                 div class="panel-head" {
                     small role="alert" id="settings-error" {}

@@ -689,11 +689,10 @@ async fn page_users(
 ) -> Result<Html<String>, AppError> {
     let range = TimeRange::from_param(q.range.as_deref());
     let directory = state.db.user_directory(range)?;
-    let patchbay = state.db.identity_patchbay_data()?;
     let health = state.db.health()?;
     let servers = state.db.list_servers()?;
 
-    let body = render_users_directory(&directory, &patchbay, range);
+    let body = render_users_directory(&directory, range);
     let markup = render_shell(
         &PageShell {
             title: "Users",
@@ -730,13 +729,12 @@ async fn page_user_detail(
             .into_response());
     };
     let is_admin_view = viewer_scope(&req_ext).is_none();
-    let canonical = state.db.list_canonical_users()?;
     let health = state.db.health()?;
     let servers = state.db.list_servers()?;
 
     let page_title = format!("{} · Timeline", detail.user.display_name());
     let base_path = format!("/users/{}?days={depth}", url_enc(&detail.user.user_id));
-    let body = render_user_detail(&detail, &canonical, is_admin_view);
+    let body = render_user_detail(&detail, is_admin_view);
     let markup = render_shell(
         &PageShell {
             title: &page_title,
@@ -1127,7 +1125,7 @@ async fn action_link_user(
     State(state): State<AppState>,
     Form(form): Form<LinkUserForm>,
 ) -> Result<Redirect, AppError> {
-    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/import");
     if form.source_user_id.trim().is_empty() || form.target_user_id.trim().is_empty() {
         return Ok(redirect_with_flash(
             &dest,
@@ -1156,7 +1154,7 @@ async fn action_unlink_user(
     State(state): State<AppState>,
     Form(form): Form<UnlinkUserForm>,
 ) -> Result<Redirect, AppError> {
-    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/import");
     let restored = state.db.unlink_user_identity(&form.source_user_id)?;
     Ok(redirect_with_flash(
         &dest,
@@ -1174,7 +1172,7 @@ async fn action_batch_links(
     State(state): State<AppState>,
     Form(form): Form<BatchLinksForm>,
 ) -> Result<Redirect, AppError> {
-    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/import");
     let parsed: BatchIdentityChanges = serde_json::from_str(&form.changes_json)
         .map_err(|e| anyhow::anyhow!("Invalid wire changes payload: {e}"))?;
     let (linked, unlinked, sessions) = state.db.apply_batch_identity_changes(&parsed)?;
@@ -1196,7 +1194,7 @@ async fn action_promote_user(
     State(state): State<AppState>,
     Form(form): Form<PromoteUserForm>,
 ) -> Result<Redirect, AppError> {
-    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/users");
+    let dest = sanitize_redirect(form.redirect_to.as_deref(), "/import");
     state.db.promote_user_to_current(&form.user_id)?;
     Ok(redirect_with_flash(
         &dest,

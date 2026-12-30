@@ -6,7 +6,7 @@ use crate::charts::{
     render_stacked_media_timeline, render_user_swimlane_timeline, render_weekday_hour_heatmap,
 };
 use crate::models::{
-    IdentityPatchbayData, MediaType, TimeRange, TrackedUser, UserDetailAnalytics, UserDirectoryRow,
+    IdentityPatchbayData, MediaType, TimeRange, UserDetailAnalytics, UserDirectoryRow,
 };
 use crate::ui::layout::fmt_int;
 use crate::ui::overview::{media_type_pill, play_method_pill, url_enc};
@@ -28,11 +28,7 @@ pub(crate) fn transcode_pill(pct: Option<f64>) -> Markup {
     html! { span class=(class) { (format!("{pct:.0}%")) } }
 }
 
-pub fn render_users_directory(
-    users: &[UserDirectoryRow],
-    patchbay: &IdentityPatchbayData,
-    range: TimeRange,
-) -> Markup {
+pub fn render_users_directory(users: &[UserDirectoryRow], range: TimeRange) -> Markup {
     let (assigned, unassigned): (Vec<_>, Vec<_>) =
         users.iter().partition(|u| u.is_current_server_user);
     // Before any current user exists, collapsing would leave the directory empty.
@@ -84,10 +80,6 @@ pub fn render_users_directory(
                     }
                 }
             }
-        }
-        details class="matcher" {
-            summary { "Match accounts · " (unassigned_account_count(patchbay)) " unassigned" }
-            (render_identity_patchbay(patchbay,"/users"))
         }
     }
 }
@@ -377,15 +369,11 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
 }
 
 /// Deep Per-User Analytics & Multi-Timeline Command Page (`/users/{id}`)
-pub fn render_user_detail(
-    detail: &UserDetailAnalytics,
-    other_users: &[TrackedUser],
-    is_admin_view: bool,
-) -> Markup {
+pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool) -> Markup {
     let u = &detail.summary;
 
     html! {
-        // User Profile Header Banner + Linked Identities + Quick Merge Control
+        // User Profile Header Banner + Linked Identities
         section class="panel" {
             div class="panel-body" style="display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap;" {
                 div style="display:flex; flex-direction:column; gap:6px;" {
@@ -413,25 +401,6 @@ pub fn render_user_detail(
                                 }
                             }
                         }
-                    }
-                }
-
-                // Inline Merge Another Account Into This User (Admin Only)
-                @if is_admin_view && other_users.len() > 1 {
-                    form method="post" action="/api/v1/users/link" style="display:flex; gap:6px; align-items:center;" {
-                        input type="hidden" name="redirect_to" value=(format!("/users/{}?range={}", url_enc(&detail.user.user_id), detail.range.code()));
-                        input type="hidden" name="target_user_id" value=(detail.user.user_id);
-                        select name="source_user_id" required style="font-size:12px; padding:5px 8px;" {
-                            option value="" { "Merge another account into " (detail.user.display_name()) "..." }
-                            @for cand in other_users {
-                                @if cand.user_id != detail.user.user_id {
-                                    option value=(cand.user_id) {
-                                        (cand.display_name()) " [" (cand.origin_badge()) "]"
-                                    }
-                                }
-                            }
-                        }
-                        button type="submit" class="btn btn-sm" { "Merge Here" }
                     }
                 }
             }

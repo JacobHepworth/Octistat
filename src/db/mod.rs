@@ -2,10 +2,11 @@ pub mod identity;
 pub mod queries;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::models::{
@@ -18,6 +19,19 @@ use crate::models::{
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
+    /// Decides where days begin and how times are shown. Stored times are always UTC.
+    time_zone: Arc<RwLock<Tz>>,
+}
+
+const SETTING_TIME_ZONE: &str = "time_zone";
+
+/// Finds a zone by its IANA name, such as `America/Denver`, in any case and with spaces allowed.
+pub fn parse_time_zone(raw: &str) -> Option<Tz> {
+    let name = raw.trim().trim_start_matches(':').replace(' ', "_");
+    chrono_tz::TZ_VARIANTS
+        .iter()
+        .copied()
+        .find(|zone| zone.name().eq_ignore_ascii_case(&name))
 }
 
 pub(crate) struct LiveCheckpoint<'a> {
@@ -73,8 +87,12 @@ impl Database {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
+            time_zone: Arc::new(RwLock::new(Tz::UTC)),
         };
         db.run_migrations()?;
+        if let Some(saved) = db.saved_time_zone()? {
+            *db.time_zone.write().expect("time zone poisoned") = saved;
+        }
         Ok(db)
     }
 
@@ -1041,6 +1059,58 @@ impl Database {
                 Some("false" | "0" | "no") => false,
                 _ => default_val,
             })
+        })
+    }
+
+    pub fn time_zone(&self) -> Tz {
+        *self.time_zone.read().expect("time zone poisoned")
+    }
+
+    pub fn set_time_zone(&self, zone: Tz) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SETTING_TIME_ZONE, zone.name()],
+            )?;
+            Ok(())
+        })?;
+        *self.time_zone.write().expect("time zone poisoned") = zone;
+        Ok(())
+    }
+
+    /// Uses `zone` until an administrator chooses one in Settings.
+    pub fn set_default_time_zone(&self, zone: Tz) -> Result<()> {
+        if self.saved_time_zone()?.is_none() {
+            *self.time_zone.write().expect("time zone poisoned") = zone;
+        }
+        Ok(())
+    }
+
+    fn saved_time_zone(&self) -> Result<Option<Tz>> {
+        let name: Option<String> = self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = ?1",
+                    params![SETTING_TIME_ZONE],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        Ok(name.as_deref().and_then(parse_time_zone))
+    }
+
+    /// Reads a setting, storing `initial` first if there is none yet.
+    pub(crate) fn setting_or_insert(&self, key: &str, initial: &str) -> Result<String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, ?2)",
+                params![key, initial],
+            )?;
+            Ok(conn.query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )?)
         })
     }
 

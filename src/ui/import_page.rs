@@ -1,10 +1,11 @@
+use chrono_tz::Tz;
 use maud::{Markup, html};
 
 use crate::auth::ApiTokenRecord;
 use crate::models::{
     DatabaseHealth, IdentityPatchbayData, ImportReport, MediaServer, WebhookConfig,
 };
-use crate::ui::layout::{fmt_bytes, fmt_int};
+use crate::ui::layout::{fmt_bytes, fmt_int, zone_label};
 use crate::ui::users::{render_identity_patchbay, unassigned_account_count};
 
 #[allow(clippy::too_many_arguments)]
@@ -17,12 +18,14 @@ pub fn render_import_and_settings_page(
     api_tokens: &[ApiTokenRecord],
     allow_viewer_login: bool,
     overlong_sessions: usize,
+    zone: Tz,
 ) -> Markup {
     html! {
         nav class="tabs" aria-label="Administration" {
             a href="#connections" {"Connections"}
             a href="#notifications" {"Notifications"}
             a href="#keys" {"API keys"}
+            a href="#time-zone" {"Time zone"}
             a href="#database" {"Database"}
             a href="#upload" {"Import history"}
             a href="#match-accounts" {"Match accounts"}
@@ -34,12 +37,12 @@ pub fn render_import_and_settings_page(
                 div {
                     h2 class="panel-title" { "Server connections" }
                     div class="panel-sub" {
-                        "Connect Jellyfin, Ferrofin or Plex servers for live session polling and user sync. Jellyfin and Ferrofin accounts can also sign in here"
+                        "Connect Jellyfin, Ferrofin or Plex servers for live session polling and user sync. Their accounts can also sign in here"
                     }
                 }
                 div style="display:flex; gap:8px; align-items:center;" {
                     form method="post" action="/api/v1/auth/toggle-viewer-login" {
-                        button type="submit" class="btn btn-sm" title="Control whether non-admin Ferrofin/Jellyfin users can log in to view their own personal stats & timeline" {
+                        button type="submit" class="btn btn-sm" title="Control whether non-admin media server users can log in to view their own personal stats & timeline" {
                             @if allow_viewer_login {
                                 "✓ User Personal Timeline Login: ON"
                             } @else {
@@ -136,7 +139,7 @@ pub fn render_import_and_settings_page(
                                         }
                                         td class="mono" style="color:var(--text-dim);" {
                                             @if let Some(dt) = srv.last_sync_at {
-                                                (dt.format("%Y-%m-%d %H:%M:%S"))
+                                                (dt.with_timezone(&zone).format("%Y-%m-%d %H:%M:%S"))
                                             } @else {
                                                 "Never"
                                             }
@@ -276,6 +279,35 @@ pub fn render_import_and_settings_page(
             }
         }
 
+        section class="panel" id="time-zone" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { "Time zone" }
+                    div class="panel-sub" {
+                        "Sets when days begin in charts and history, and how times are shown to everyone. Exports stay in UTC"
+                    }
+                }
+                span class="pill pill-slate" { (zone_label(zone)) }
+            }
+            div class="panel-body" {
+                form method="post" action="/api/v1/time-zone" class="form-grid" {
+                    div class="field" {
+                        label for="time-zone-name" { "Time zone" }
+                        input id="time-zone-name" type="text" name="time_zone" value=(zone.name()) list="time-zones" required autocomplete="off" spellcheck="false" placeholder="America/Denver";
+                        datalist id="time-zones" {
+                            @for name in chrono_tz::TZ_VARIANTS.iter().map(|z| z.name()).filter(|n| n.contains('/') || *n == "UTC") {
+                                option value=(name) {}
+                            }
+                        }
+                    }
+                    div style="display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap;" {
+                        button type="button" class="btn" id="time-zone-detect" hidden { "Use this browser's" }
+                        button type="submit" class="btn btn-primary" { "Save time zone" }
+                    }
+                }
+            }
+        }
+
         // 3. Database Health & Maintenance
         section class="panel" id="database" {
             div class="panel-head" {
@@ -313,7 +345,7 @@ pub fn render_import_and_settings_page(
                     span { "History Span" }
                     strong {
                         @if let (Some(e), Some(l)) = (health.earliest_session, health.latest_session) {
-                            (e.format("%Y-%m-%d")) " → " (l.format("%Y-%m-%d"))
+                            (e.with_timezone(&zone).format("%Y-%m-%d")) " → " (l.with_timezone(&zone).format("%Y-%m-%d"))
                         } @else {
                             "Empty"
                         }
@@ -416,7 +448,7 @@ pub fn render_import_and_settings_page(
                         table class="data-table" {
                             thead {
                                 tr {
-                                    th { "Imported At (UTC)" }
+                                    th title=(zone_label(zone)) { "Imported At" }
                                     th { "File" }
                                     th { "Detected Format" }
                                     th { "Sessions Imported" }
@@ -430,7 +462,7 @@ pub fn render_import_and_settings_page(
                                 @for job in imports {
                                     tr {
                                         td class="mono" style="color:var(--text-muted);" {
-                                            (job.imported_at.format("%Y-%m-%d %H:%M:%S"))
+                                            (job.imported_at.with_timezone(&zone).format("%Y-%m-%d %H:%M:%S"))
                                         }
                                         td class="mono" {
                                             strong { (job.filename) }

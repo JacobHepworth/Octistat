@@ -83,7 +83,7 @@ impl MediaServer {
         }
     }
 
-    /// Plex accounts live on plex.tv, so these servers cannot verify an Octistat sign-in.
+    /// Plex accounts live on plex.tv, so these servers cannot verify a username and password.
     pub fn is_plex(&self) -> bool {
         match self.kind {
             ServerKind::Plex => true,
@@ -98,7 +98,26 @@ impl MediaServer {
     pub fn normalized_url(raw: &str) -> String {
         // Canonicalize host casing and default ports, preserving case-sensitive base paths.
         let raw = raw.trim();
-        let parsed = reqwest::Url::parse(raw);
+        // People also paste what their browser shows. Requests add their own paths to the base
+        // address, and a token in it would end up in error messages.
+        let parsed = reqwest::Url::parse(raw).map(|mut url| {
+            let from_plex = url
+                .query_pairs()
+                .any(|(key, _)| key.eq_ignore_ascii_case("x-plex-token"));
+            url.set_query(None);
+            url.set_fragment(None);
+            if from_plex {
+                url.set_path("");
+            }
+            let path = url
+                .path()
+                .trim_end_matches("index.html")
+                .trim_end_matches('/');
+            if let Some(base) = path.strip_suffix("/web").map(str::to_owned) {
+                url.set_path(&base);
+            }
+            url
+        });
         parsed
             .as_ref()
             .map_or(raw, |u| u.as_str())
@@ -556,6 +575,8 @@ impl DailyMediaStack {
 pub struct ConcurrencyPoint {
     pub label: String,
     pub timestamp: DateTime<Utc>,
+    /// The day it falls on in the chosen time zone.
+    pub date: NaiveDate,
     pub total_streams: i64,
     pub transcode_streams: i64,
     pub total_mbps: f64,

@@ -19,6 +19,8 @@ use crate::ui::overview::url_enc;
 use crate::web::AppState;
 
 pub const SESSION_COOKIE_NAME: &str = "octistat_session";
+/// Ties a sign-in at plex.tv to the browser that started it.
+pub const PLEX_COOKIE_NAME: &str = "octistat_plex";
 pub const SETTING_ALLOW_VIEWER_LOGIN: &str = "allow_viewer_login";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +94,7 @@ fn hash_token(raw_token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn generate_random_token(prefix: &str) -> String {
+pub(crate) fn generate_random_token(prefix: &str) -> String {
     let u1 = uuid::Uuid::new_v4().simple().to_string();
     let u2 = uuid::Uuid::new_v4().simple().to_string();
     format!("{prefix}_{u1}{u2}")
@@ -118,8 +120,8 @@ fn url_decode_simple(raw: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Servers whose accounts can sign in to Octistat. Plex cannot, so a Plex-only install still
-/// needs a local administrator from `/setup`.
+/// Servers that finish `/setup` by themselves. Plex sign-in depends on plex.tv, so a Plex-only
+/// install still needs a local administrator from `/setup`.
 const COUNT_SIGN_IN_SERVERS: &str = "SELECT COUNT(*) FROM media_servers
      WHERE NOT (kind = 'plex' OR (kind = 'auto' AND COALESCE(detected_product, '') LIKE '%plex%'))";
 
@@ -173,8 +175,8 @@ impl Database {
         })
     }
 
-    /// Creates a session token after successfully authenticating a user against Jellyfin or Ferrofin
-    /// (`/Users/AuthenticateByName`). Administrators receive `AuthRole::Admin`; non-admin media users
+    /// Creates a session token after a Jellyfin or Ferrofin server (`/Users/AuthenticateByName`) or
+    /// plex.tv confirmed a user. Administrators receive `AuthRole::Admin`; non-admin media users
     /// receive `AuthRole::Viewer` scoped strictly to their own user ID. The account's own ID is stored,
     /// and `validate_session_principal` resolves its unified profile on each request, so linking or
     /// unlinking accounts takes effect on open sessions.
@@ -473,11 +475,14 @@ pub async fn auth_gate_middleware(
     if path == "/setup" || path == "/setup/media-server" {
         return Redirect::to("/").into_response();
     }
-    if path == "/login" || path == "/logout" {
+    if matches!(
+        path.as_str(),
+        "/login" | "/login/plex" | "/login/plex/return" | "/logout"
+    ) {
         return next.run(req).await;
     }
 
-    // 1. Check session cookie (Admin OR Ferrofin/Jellyfin Viewer!)
+    // 1. Check session cookie (Admin OR media server Viewer!)
     if let Some(tok) = extract_cookie(req.headers(), SESSION_COOKIE_NAME)
         && let Some(principal) = state.db.validate_session_principal(&tok).ok().flatten()
     {

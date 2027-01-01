@@ -594,4 +594,14 @@
     }
     setInterval(refreshLive, 5000);
   }
+
+  const detect = document.getElementById('time-zone-detect');
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (detect && zone) {
+    detect.hidden = false;
+    detect.title = zone;
+    detect.addEventListener('click', () => {
+      document.getElementById('time-zone-name').value = zone;
+    });
+  }
 })();

@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 
 use octistat::{
-    db::Database,
+    db::{Database, parse_time_zone},
     demo::seed_demo_data,
     importer::{ImportOptions, import_file},
     models::{MediaServer, ServerKind},
@@ -203,6 +203,14 @@ async fn shutdown_signal() {
 }
 
 async fn run_server(db: Database, bind: &str, seed_demo: bool, require_auth: bool) -> Result<()> {
+    if let Some(name) = std::env::var("TZ").ok().filter(|s| !s.trim().is_empty()) {
+        match parse_time_zone(&name) {
+            Some(zone) => db.set_default_time_zone(zone)?,
+            None => {
+                warn!("Ignoring TZ because '{name}' is not a time zone name like America/Denver")
+            }
+        }
+    }
     bootstrap_server(&db, |name| std::env::var(name).ok())?;
     let engine = TelemetryEngine::new(db.clone());
 

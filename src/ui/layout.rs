@@ -1,3 +1,4 @@
+use chrono_tz::Tz;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
 use crate::models::{DatabaseHealth, MediaServer, TimeRange};
@@ -166,6 +167,11 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
             }
         }
     }
+}
+
+/// A time zone as shown on pages, such as `America/New York`.
+pub fn zone_label(zone: Tz) -> String {
+    zone.name().replace('_', " ")
 }
 
 pub fn fmt_int(n: i64) -> String {

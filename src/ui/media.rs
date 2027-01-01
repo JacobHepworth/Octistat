@@ -1,3 +1,4 @@
+use chrono_tz::Tz;
 use maud::{Markup, html};
 
 use crate::charts::{
@@ -8,7 +9,7 @@ use crate::models::MediaTitleDossier;
 use crate::ui::layout::fmt_int;
 use crate::ui::overview::{media_type_pill, play_method_pill, url_enc};
 
-pub fn render_media_dossier_page(d: &MediaTitleDossier) -> Markup {
+pub fn render_media_dossier_page(d: &MediaTitleDossier, zone: Tz) -> Markup {
     html! {
         section class="panel" {
             div class="panel-body" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;" {
@@ -179,7 +180,7 @@ pub fn render_media_dossier_page(d: &MediaTitleDossier) -> Markup {
                     tbody {
                         @for s in &d.recent_sessions {
                             tr {
-                                td class="mono" style="color:var(--text-muted);" { (s.started_at.format("%Y-%m-%d %H:%M")) }
+                                td class="mono" style="color:var(--text-muted);" { (s.started_at.with_timezone(&zone).format("%Y-%m-%d %H:%M")) }
                                 td {
                                     a class="row-link" href=(format!("/users/{}", url_enc(&s.user_id))) {
                                         (s.username)

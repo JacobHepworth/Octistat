@@ -8,6 +8,8 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue, header};
 use sha2::{Digest, Sha256};
 
+use crate::sync::PlexPin;
+
 pub const MIN_PASSWORD_LEN: usize = 12;
 pub const LOGIN_MAX_FAILURES: u32 = 5;
 pub const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
@@ -78,6 +80,79 @@ impl LoginGuard {
         let mut guard = self.inner.lock().expect("login guard poisoned");
         guard.remove(key);
     }
+}
+
+/// How long somebody has to confirm a sign-in at plex.tv.
+pub const PLEX_VISIT_LIFETIME: Duration = Duration::from_secs(15 * 60);
+const PLEX_VISITS_PER_CLIENT: usize = 32;
+const PLEX_VISITS: usize = 1024;
+
+/// Sign-ins under way at plex.tv. Only the browser holding the key in its cookie can finish one,
+/// and only once.
+#[derive(Clone, Default)]
+pub struct PlexVisits {
+    inner: Arc<Mutex<HashMap<String, PlexVisit>>>,
+}
+
+struct PlexVisit {
+    pin: PlexPin,
+    client: String,
+    started: Instant,
+}
+
+impl PlexVisits {
+    /// Remembers a PIN under `key`. A client with too many open visits loses its oldest one.
+    /// Returns false when there is no room left.
+    pub fn insert(&self, key: &str, client: &str, pin: PlexPin) -> bool {
+        let mut visits = self.inner.lock().expect("plex visits poisoned");
+        visits.retain(|_, v| v.started.elapsed() < PLEX_VISIT_LIFETIME);
+        if visits.values().filter(|v| v.client == client).count() >= PLEX_VISITS_PER_CLIENT {
+            let oldest = visits
+                .iter()
+                .filter(|(_, v)| v.client == client)
+                .min_by_key(|(_, v)| v.started)
+                .map(|(key, _)| key.clone());
+            oldest.and_then(|key| visits.remove(&key));
+        }
+        if visits.len() >= PLEX_VISITS {
+            return false;
+        }
+        visits.insert(
+            key.to_owned(),
+            PlexVisit {
+                pin,
+                client: client.to_owned(),
+                started: Instant::now(),
+            },
+        );
+        true
+    }
+
+    pub fn take(&self, key: &str) -> Option<PlexPin> {
+        let mut visits = self.inner.lock().expect("plex visits poisoned");
+        visits
+            .remove(key)
+            .filter(|v| v.started.elapsed() < PLEX_VISIT_LIFETIME)
+            .map(|v| v.pin)
+    }
+}
+
+/// The address a browser used to open Octistat, without a path, if the request names a usable one.
+pub fn public_origin(headers: &HeaderMap, https: bool, trust_proxy: bool) -> Option<String> {
+    let host = trust_proxy
+        .then(|| headers.get("x-forwarded-host"))
+        .flatten()
+        .or_else(|| headers.get(header::HOST))?
+        .to_str()
+        .ok()?
+        .split(',')
+        .next()?
+        .trim();
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-._:[]".contains(&b);
+    if host.is_empty() || !host.bytes().all(allowed) {
+        return None;
+    }
+    Some(format!("{}://{host}", if https { "https" } else { "http" }))
 }
 
 fn prune_expired(guard: &mut HashMap<String, AttemptWindow>) {
@@ -189,6 +264,21 @@ pub fn validate_outbound_http_url(raw: &str) -> Result<reqwest::Url> {
     Ok(parsed)
 }
 
+/// Advice to add when a server at this address does not answer. Empty unless it is a loopback one,
+/// which inside a container leads back to Octistat itself.
+pub fn loopback_hint(raw: &str) -> &'static str {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return "";
+    };
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_matches(['[', ']']);
+    if host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+        ". If Octistat runs in Docker, localhost is its own container. Use the server's network address instead, such as http://192.168.1.10:8096"
+    } else {
+        ""
+    }
+}
+
 fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -239,6 +329,39 @@ mod tests {
         assert!(validate_outbound_http_url("http://169.254.169.254/latest").is_err());
         assert!(validate_outbound_http_url("http://metadata.google.internal/").is_err());
         assert!(validate_outbound_http_url("http://user:pass@jellyfin.local").is_err());
+    }
+
+    #[test]
+    fn plex_visits_finish_once_and_make_room_for_the_same_client() {
+        let visits = PlexVisits::default();
+        let pin = |id| PlexPin {
+            id,
+            code: "code".into(),
+        };
+        assert!(visits.insert("other", "5.6.7.8", pin(0)));
+        for n in 0..=PLEX_VISITS_PER_CLIENT {
+            assert!(visits.insert(&format!("key{n}"), "1.2.3.4", pin(n as i64)));
+        }
+        assert!(visits.take("key0").is_none());
+        assert_eq!(visits.take("key1").unwrap().id, 1);
+        assert!(visits.take("key1").is_none());
+        assert!(visits.take("other").is_some());
+    }
+
+    #[test]
+    fn public_origin_trusts_forwarded_hosts_only_behind_a_proxy() {
+        let mut headers = HeaderMap::new();
+        assert!(public_origin(&headers, false, false).is_none());
+        headers.insert("host", HeaderValue::from_static("nas.local:8097"));
+        headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("stats.example"),
+        );
+        let origin = |https, proxy| public_origin(&headers, https, proxy).unwrap();
+        assert_eq!(origin(false, false), "http://nas.local:8097");
+        assert_eq!(origin(true, true), "https://stats.example");
+        headers.insert("host", HeaderValue::from_static("evil.example/path?"));
+        assert!(public_origin(&headers, false, false).is_none());
     }
 
     #[test]

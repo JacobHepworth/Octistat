@@ -1,3 +1,4 @@
+use chrono_tz::Tz;
 use maud::{Markup, html};
 
 use crate::charts::{
@@ -9,10 +10,10 @@ use crate::models::{
     ActiveStream, MediaType, OverviewAnalytics, PlayMethod, TimeRange, TopTitleStat,
     is_plex_product,
 };
-use crate::ui::layout::{fmt_bytes, fmt_int};
+use crate::ui::layout::{fmt_bytes, fmt_int, zone_label};
 use crate::ui::users::transcode_pill;
 
-fn stream(s: &ActiveStream) -> Markup {
+fn stream(s: &ActiveStream, zone: Tz) -> Markup {
     let pct = (s.runtime_secs > 0)
         .then(|| (100.0 * s.position_secs as f64 / s.runtime_secs as f64).clamp(0., 100.));
     let icon = match s.media_type {
@@ -56,7 +57,7 @@ fn stream(s: &ActiveStream) -> Markup {
             }
             div class="extra" {
                 a class="row-link" href=(format!("/users/{}",url_enc(&s.user_id))) {(s.username)}
-                " · " (s.item_name) " · " (s.started_at.format("%H:%M UTC")) " · " (fmt_duration_short(s.position_secs))
+                " · " (s.item_name) " · " (s.started_at.with_timezone(&zone).format("%H:%M")) " · " (fmt_duration_short(s.position_secs))
                 @if pct.is_some() { " / " (fmt_duration_short(s.runtime_secs)) }
                 " · " (s.server_kind) " · " (s.client_name) " · " (s.device_name)
                 " · " (s.resolution) " · " (s.video_pipeline) " · " (s.audio_pipeline)
@@ -85,7 +86,7 @@ fn stream(s: &ActiveStream) -> Markup {
     }
 }
 
-fn daily(data: &OverviewAnalytics) -> Markup {
+fn daily(data: &OverviewAnalytics, zone: Tz) -> Markup {
     let days = &data.daily_stacks;
     let (Some(first), Some(last)) = (days.first(), days.last()) else {
         return html! {};
@@ -105,7 +106,7 @@ fn daily(data: &OverviewAnalytics) -> Markup {
     html! {
         figure {
             figcaption class="line" {
-                div { b {(if monthly {"Monthly activity"} else {"Daily activity"})} p class="sub" {(stamp(first.date)) " – " (stamp(last.date)) " · UTC"} }
+                div { b {(if monthly {"Monthly activity"} else {"Daily activity"})} p class="sub" {(stamp(first.date)) " – " (stamp(last.date)) " · " (zone_label(zone))} }
                 div class="switch" role="group" aria-label="Daily measure" {
                     button type="button" aria-pressed="true" data-series="hours" {"Hours"}
                     button type="button" aria-pressed="false" data-series="sessions" {"Sessions"}
@@ -141,7 +142,7 @@ fn daily(data: &OverviewAnalytics) -> Markup {
             details class="values" {
                 summary {"Daily values"}
                 div class="table-scroll" { table class="data-table" {
-                    thead { tr { @for h in [if monthly {"Month (UTC)"} else {"Date (UTC)"},"TV","Movies","Audio","Other","Total time","Sessions"] { th {(h)} } } }
+                    thead { tr { @for h in [if monthly {"Month"} else {"Date"},"TV","Movies","Audio","Other","Total time","Sessions"] { th {(h)} } } }
                     tbody { @for d in days { tr { td { a class="row-link" href=(history_period_href(d.date, monthly, ChartScope::default())) {(if monthly { d.date.format("%Y-%m").to_string() } else { d.date.to_string() })} } @for secs in [d.episode_secs,d.movie_secs,d.audio_secs,d.other_secs,d.total_secs()] {
                         td {(format!("{}:{:02}:{:02}",secs/3600,secs/60%60,secs%60))}
                     } td {(d.play_count)} } } }
@@ -151,7 +152,7 @@ fn daily(data: &OverviewAnalytics) -> Markup {
     }
 }
 
-pub fn render_live_panel(active_streams: &[ActiveStream]) -> Markup {
+pub fn render_live_panel(active_streams: &[ActiveStream], zone: Tz) -> Markup {
     let n = active_streams.len();
     let total: f64 = active_streams.iter().map(|s| s.bitrate_mbps).sum();
     html! {
@@ -160,7 +161,7 @@ pub fn render_live_panel(active_streams: &[ActiveStream]) -> Markup {
                 @if n>0 { span class="live" {(n) (if n==1 {" stream"} else {" streams"}) (format!(" · {total:.1} Mbps"))} }
                 @else {span class="sub" {"No active streams"}}
             }
-            @for s in active_streams {(stream(s))}
+            @for s in active_streams {(stream(s, zone))}
         }
     }
 }
@@ -243,6 +244,7 @@ pub fn render_overview(
     data: &OverviewAnalytics,
     active_streams: &[ActiveStream],
     health: &crate::models::DatabaseHealth,
+    zone: Tz,
 ) -> Markup {
     let n = active_streams.len();
     if health.total_sessions == 0 && n == 0 {
@@ -290,7 +292,7 @@ pub fn render_overview(
             div class="panel panel-body" {"No sessions in this period. " a class="row-link" href="/?range=all" {"Show all history"} }
         }
         div id="home-panels" {
-        (render_live_panel(active_streams))
+        (render_live_panel(active_streams, zone))
         section data-widget="summary" class="panel" {
             div class="line summary-head" {
                 h2 {"Activity"}
@@ -326,7 +328,7 @@ pub fn render_overview(
                 }
             }
         }
-        section data-widget="daily" data-name="Daily chart" class="panel" {(daily(data))}
+        section data-widget="daily" data-name="Daily chart" class="panel" {(daily(data, zone))}
         (render_popular(data))
         section data-widget="network" class="panel" {
                 div class="panel-head" {h2 {"Network load"} span class="sub" {"Peak streams · " (data.peak_concurrent_streams) "  /  Peak bandwidth · " (format!("{:.1} Mbps",data.peak_bandwidth_mbps))}}
@@ -354,7 +356,7 @@ pub fn render_overview(
                             th { "Plays" }
                             th { "Media Split" }
                             th { "Transcode %" }
-                            th title="Local time on the Octistat server" { "Peak Hr (local)" }
+                            th title=(zone_label(zone)) { "Peak Hr" }
                             th { "Primary Client / Device" }
                             th { "14-Day Trend" }
                             th { "Last Watched" }
@@ -489,7 +491,7 @@ pub fn render_overview(
             div class="panel" {
                 div class="panel-head" {
                     h2 class="panel-title" { "Viewing patterns" }
-                    span class="panel-sub mono" { "By hour and weekday · UTC" }
+                    span class="panel-sub mono" { "By hour and weekday · " (zone_label(zone)) }
                 }
                 div class="panel-body" {
                     div class="grid-side-main" {
@@ -557,11 +559,11 @@ pub fn render_overview(
             div class="panel-head" { h2 {"Recent sessions"} a class="row-link" href="/history" {"Open history"} }
             div class="table-scroll" {
                 table class="data-table" {
-                    thead { tr { @for title in ["Started (UTC)","User","Title","Client","Device","Playback","Resolution","Watched","Progress","Source"] {th {(title)}} } }
+                    thead { tr { @for title in ["Started","User","Title","Client","Device","Playback","Resolution","Watched","Progress","Source"] {th title=[(title == "Started").then(|| zone_label(zone))] {(title)}} } }
                     tbody {
                         @for session in &data.recent_sessions {
                             tr {
-                                td {(session.started_at.format("%b %d %H:%M"))}
+                                td {(session.started_at.with_timezone(&zone).format("%b %d %H:%M"))}
                                 td { a class="row-link" href=(format!("/users/{}?range={}",url_enc(&session.user_id),data.range.code())) {(session.username)} }
                                 td {
                                     @let name=session.series_name.as_deref().unwrap_or(&session.item_name);

@@ -1,3 +1,4 @@
+use chrono_tz::Tz;
 use maud::{Markup, html};
 
 use crate::charts::{
@@ -6,7 +7,7 @@ use crate::charts::{
 use crate::models::{NetworkAndTranscodeAnalytics, TranscodeCulpritRow};
 use crate::ui::layout::fmt_int;
 
-pub fn render_telemetry_observatory(data: &NetworkAndTranscodeAnalytics) -> Markup {
+pub fn render_telemetry_observatory(data: &NetworkAndTranscodeAnalytics, zone: Tz) -> Markup {
     let lan_share = if data.total_plays > 0 {
         (data.lan_plays as f64 / data.total_plays as f64) * 100.0
     } else {
@@ -141,7 +142,7 @@ pub fn render_telemetry_observatory(data: &NetworkAndTranscodeAnalytics) -> Mark
                             th { "Watch Time" }
                             th { "Est. Data" }
                             th { "Transcode %" }
-                            th { "Last Seen (UTC)" }
+                            th title=(crate::ui::layout::zone_label(zone)) { "Last Seen" }
                         }
                     }
                     tbody {
@@ -166,7 +167,7 @@ pub fn render_telemetry_observatory(data: &NetworkAndTranscodeAnalytics) -> Mark
                                     }
                                 }
                                 td class="mono" style="color:var(--text-dim);" {
-                                    (ep.last_seen.format("%Y-%m-%d %H:%M"))
+                                    (ep.last_seen.with_timezone(&zone).format("%Y-%m-%d %H:%M"))
                                 }
                             }
                         }

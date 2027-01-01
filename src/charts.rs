@@ -36,7 +36,7 @@ pub struct ChartScope<'a> {
     pub search: Option<&'a str>,
 }
 
-/// History URL for one UTC day, or for the month when `monthly` is true.
+/// History URL for one day, or for the month when `monthly` is true.
 pub fn history_period_href(date: NaiveDate, monthly: bool, scope: ChartScope<'_>) -> String {
     let mut href = if monthly {
         format!("/history?range=all&month={}", date.format("%Y-%m"))
@@ -408,11 +408,7 @@ pub fn render_concurrency_bandwidth_chart(points: &[ConcurrencyPoint], height: u
             "{} · Peak {} concurrent streams ({} transcoding) · {:.1} Mbps peak throughput",
             p.label, p.total_streams, p.transcode_streams, p.total_mbps
         ));
-        let href = xml_escape(&history_period_href(
-            p.timestamp.date_naive(),
-            false,
-            ChartScope::default(),
-        ));
+        let href = xml_escape(&history_period_href(p.date, false, ChartScope::default()));
         let _ = write!(
             svg,
             r##"<a href="{href}" data-tip="{tip}" aria-label="{tip}"><rect class="hover-col" x="{hx:.2}" y="{pad_t:.1}" width="{col_w:.2}" height="{plot_h:.1}" fill="transparent"><title>{tip}</title></rect></a>"##

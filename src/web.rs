@@ -21,26 +21,27 @@ use tokio_stream::wrappers::BroadcastStream;
 use tower_http::compression::CompressionLayer;
 
 use crate::auth::{
-    AuthPrincipal, AuthRole, SESSION_COOKIE_NAME, auth_gate_middleware, build_session_cookie,
-    extract_cookie,
+    AuthPrincipal, AuthRole, PLEX_COOKIE_NAME, SESSION_COOKIE_NAME, auth_gate_middleware,
+    build_session_cookie, extract_cookie, generate_random_token,
 };
-use crate::db::Database;
 use crate::db::queries::HistoryFilter;
+use crate::db::{Database, parse_time_zone};
 use crate::demo::seed_demo_data;
 use crate::importer::{ImportOptions, MAX_IMPORT_BYTES, import_bytes};
 use crate::models::{
     BatchIdentityChanges, MediaServer, MediaType, ServerKind, TimeRange, WebhookConfig,
 };
 use crate::security::{
-    CookieSecureMode, LoginGuard, apply_security_headers, client_key, connect_addr,
-    cookie_should_be_secure, request_is_https, setup_token_matches, validate_outbound_http_url,
+    CookieSecureMode, LoginGuard, PLEX_VISIT_LIFETIME, PlexVisits, apply_security_headers,
+    client_key, connect_addr, cookie_should_be_secure, loopback_hint, public_origin,
+    request_is_https, setup_token_matches, validate_outbound_http_url,
 };
-use crate::sync::{MessageDelivery, TelemetryEngine};
+use crate::sync::{MessageDelivery, SignInError, TelemetryEngine};
 use crate::ui::{
     auth_pages::{render_login_page, render_setup_page},
     history::render_history_page,
     import_page::render_import_and_settings_page,
-    layout::{NavTab, PageShell, render_shell},
+    layout::{NavTab, PageShell, render_shell, zone_label},
     libraries::render_libraries_page,
     media::render_media_dossier_page,
     overview::{render_overview, url_enc},
@@ -56,6 +57,7 @@ pub struct AppState {
     pub setup_token: Option<Arc<str>>,
     setup_token_logged: Arc<std::sync::Once>,
     pub login_guard: Arc<LoginGuard>,
+    pub plex_visits: PlexVisits,
     pub trust_proxy: bool,
     pub cookie_secure: CookieSecureMode,
 }
@@ -69,6 +71,7 @@ impl AppState {
             setup_token: None,
             setup_token_logged: Arc::new(std::sync::Once::new()),
             login_guard: Arc::new(LoginGuard::new()),
+            plex_visits: PlexVisits::default(),
             trust_proxy: false,
             cookie_secure: CookieSecureMode::Auto,
         }
@@ -94,6 +97,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/setup", get(page_setup).post(action_setup))
         .route("/setup/media-server", post(action_setup_media_server))
         .route("/login", get(page_login).post(action_login))
+        .route("/login/plex", get(action_plex_login))
+        .route("/login/plex/return", get(action_plex_return))
         .route("/logout", post(action_logout))
         .route(
             "/api/v1/auth/toggle-viewer-login",
@@ -146,6 +151,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/webhooks/delete", post(action_delete_webhook))
         .route("/api/v1/tokens/create", post(action_create_token))
         .route("/api/v1/tokens/delete", post(action_delete_token))
+        .route("/api/v1/time-zone", post(action_set_time_zone))
         .route("/api/v1/db/optimize", post(action_optimize_db))
         .route("/api/v1/db/repair-sessions", post(action_repair_sessions))
         .route("/api/v1/demo/seed", post(action_seed_demo))
@@ -407,10 +413,11 @@ async fn action_setup_media_server(
         .into_response());
     }
 
+    let server_url = MediaServer::normalized_url(&form.server_url);
     // Identify Plex first so a password is never posted to a server that cannot check it.
-    if state.engine.probe_plex(&form.server_url).await.is_ok() {
+    if state.engine.probe_plex(&server_url).await.is_ok() {
         return Ok(setup_redirect(
-            "/setup?error=Plex%20servers%20cannot%20verify%20sign-ins.%20Set%20up%20a%20local%20administrator%20below%2C%20then%20add%20Plex%20under%20Settings.",
+            "/setup?error=Plex%20cannot%20complete%20setup.%20Set%20up%20a%20local%20administrator%20below%2C%20then%20add%20Plex%20under%20Settings.",
             form.setup_token.as_deref(),
         )
         .into_response());
@@ -418,7 +425,7 @@ async fn action_setup_media_server(
 
     let auth_res = match state
         .engine
-        .authenticate_by_name(&form.server_url, &form.username, &form.password)
+        .authenticate_by_name(&server_url, &form.username, &form.password)
         .await
     {
         Ok(r) => r,
@@ -445,7 +452,7 @@ async fn action_setup_media_server(
         Some(key) if !key.is_empty() => key.to_owned(),
         _ => state
             .engine
-            .try_provision_permanent_api_key(&form.server_url, &auth_res.access_token)
+            .try_provision_permanent_api_key(&server_url, &auth_res.access_token)
             .await
             .unwrap_or(auth_res.access_token),
     };
@@ -459,7 +466,7 @@ async fn action_setup_media_server(
 
     let mut srv = MediaServer::new(
         srv_name,
-        &form.server_url,
+        &server_url,
         effective_token,
         ServerKind::from_db(form.kind.as_deref().unwrap_or("auto")),
     );
@@ -497,6 +504,8 @@ struct LoginForm {
     password: String,
 }
 
+const VIEWERS_REFUSED: &str = "Administrator account required (personal viewer login is disabled)";
+
 async fn action_login(
     State(state): State<AppState>,
     connect: ClientAddr,
@@ -512,14 +521,27 @@ async fn action_login(
     //    access on any server wins, so a viewer match only counts once every server was tried.
     let servers = state.db.list_servers()?;
     let mut viewer_match = None;
+    let mut not_allowed = false;
+    let mut unavailable = false;
 
     for srv in servers.iter().filter(|s| !s.is_plex()) {
-        let Ok(auth_res) = state
+        let auth_res = match state
             .engine
             .authenticate_by_name(&srv.url, &form.username, &form.password)
             .await
-        else {
-            continue;
+        {
+            Ok(auth_res) => auth_res,
+            Err(err) => {
+                match &err {
+                    SignInError::Invalid => {}
+                    SignInError::NotAllowed => not_allowed = true,
+                    SignInError::Unavailable(reason) => {
+                        tracing::warn!("Could not check a sign-in with '{}': {reason}", srv.name);
+                        unavailable = true;
+                    }
+                }
+                continue;
+            }
         };
         if !auth_res.is_admin {
             viewer_match.get_or_insert((srv, auth_res));
@@ -555,10 +577,7 @@ async fn action_login(
     if let Some((srv, auth_res)) = viewer_match {
         if !state.db.allow_viewer_login()? {
             state.login_guard.record_failure(&client);
-            return Ok(Redirect::to(
-                "/login?error=Administrator%20account%20required%20(personal%20viewer%20login%20is%20disabled)",
-            )
-            .into_response());
+            return Ok(login_error(VIEWERS_REFUSED));
         }
         let token = start_media_session(&state, srv, &auth_res)?;
         state.login_guard.record_success(&client);
@@ -566,11 +585,156 @@ async fn action_login(
         return Ok(signed_in_response(&state, &req_headers, &token, &dest));
     }
 
+    // Counts even when a server was unavailable, because the local administrator was checked.
     state.login_guard.record_failure(&client);
-    Ok(
-        Redirect::to("/login?error=Invalid%20Ferrofin%20%2F%20Jellyfin%20or%20admin%20credentials")
-            .into_response(),
+    let message = if not_allowed {
+        "The media server does not allow this account to sign in here. It may be disabled, or limited by device, time of day, remote access or number of sessions"
+    } else if unavailable {
+        "Octistat could not check this sign-in with the media server. Try again later, or ask an administrator to check the connection"
+    } else {
+        "Invalid Ferrofin / Jellyfin or admin credentials"
+    };
+    Ok(login_error(message))
+}
+
+fn login_error(message: &str) -> Response {
+    Redirect::to(&format!("/login?error={}", url_enc(message))).into_response()
+}
+
+fn plex_cookie(state: &AppState, headers: &HeaderMap, key: &str, max_age_secs: u64) -> String {
+    let secure = cookie_should_be_secure(state.cookie_secure, headers, state.trust_proxy);
+    // Lax, because the browser comes back from another site.
+    format!(
+        "{PLEX_COOKIE_NAME}={key}; Path=/login/plex; HttpOnly; SameSite=Lax{}; Max-Age={max_age_secs}",
+        if secure { "; Secure" } else { "" }
     )
+}
+
+/// Sends the browser to plex.tv. A plain link leads here, since the content security policy stops
+/// forms from ending up on another site.
+async fn action_plex_login(
+    State(state): State<AppState>,
+    connect: ClientAddr,
+    req_headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let client = client_key(connect.0, &req_headers, state.trust_proxy);
+    if let Err(retry) = state.login_guard.check(&client) {
+        return Ok(login_locked_response(retry));
+    }
+    if !state.db.list_servers()?.iter().any(MediaServer::is_plex) {
+        return Ok(login_error("No Plex server is connected"));
+    }
+    let https = request_is_https(&req_headers, state.trust_proxy)
+        || matches!(state.cookie_secure, CookieSecureMode::Always);
+    let Some(origin) = public_origin(&req_headers, https, state.trust_proxy) else {
+        return Ok(login_error("Open Octistat at its usual address first"));
+    };
+    let (pin, url) = match state
+        .engine
+        .start_plex_sign_in(&format!("{origin}/login/plex/return"))
+        .await
+    {
+        Ok(started) => started,
+        Err(err) => {
+            tracing::warn!("Could not start a Plex sign-in: {err:#}");
+            return Ok(login_error(
+                "Octistat could not reach Plex. Try again later",
+            ));
+        }
+    };
+    let key = generate_random_token("ocp");
+    if !state.plex_visits.insert(&key, &client, pin) {
+        return Ok(login_error("Too many pending sign-ins. Try again later"));
+    }
+    let cookie = plex_cookie(&state, &req_headers, &key, PLEX_VISIT_LIFETIME.as_secs());
+    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(&url)).into_response())
+}
+
+/// The way back from plex.tv.
+async fn action_plex_return(
+    State(state): State<AppState>,
+    connect: ClientAddr,
+    req_headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let client = client_key(connect.0, &req_headers, state.trust_proxy);
+    if let Err(retry) = state.login_guard.check(&client) {
+        return Ok(login_locked_response(retry));
+    }
+    let mut response = finish_plex_login(&state, &client, &req_headers).await?;
+    let clear = plex_cookie(&state, &req_headers, "", 0);
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, clear.parse().unwrap());
+    Ok(response)
+}
+
+async fn finish_plex_login(
+    state: &AppState,
+    client: &str,
+    req_headers: &HeaderMap,
+) -> Result<Response, AppError> {
+    let Some(pin) =
+        extract_cookie(req_headers, PLEX_COOKIE_NAME).and_then(|key| state.plex_visits.take(&key))
+    else {
+        return Ok(login_error(
+            "This Plex sign-in has expired or began in another browser. Try again",
+        ));
+    };
+    let account = match state.engine.finish_plex_sign_in(&pin).await {
+        Ok(Some(account)) => account,
+        Ok(None) => return Ok(login_error("Plex did not confirm this sign-in. Try again")),
+        Err(err) => {
+            tracing::warn!("Could not finish a Plex sign-in: {err:#}");
+            return Ok(login_error(
+                "Octistat could not check this sign-in with Plex. Try again later",
+            ));
+        }
+    };
+
+    // Ask each server who it is now, because another one may answer at a saved address. Owning
+    // any of them wins, like administrators do on Jellyfin.
+    let servers = state.db.list_servers()?;
+    let mut viewer_match = None;
+    let mut unavailable = false;
+    for srv in servers.iter().filter(|s| s.is_plex()) {
+        let Ok((_, _, Some(machine_id))) = state.engine.probe_plex(&srv.url).await else {
+            tracing::warn!("Could not identify '{}' for a Plex sign-in", srv.name);
+            unavailable = true;
+            continue;
+        };
+        match account.owns(&machine_id) {
+            Some(true) => {
+                let id = account.user_id(srv, true);
+                let token = start_session(state, "plex", &srv.id, &id, &account.username, true)?;
+                state.login_guard.record_success(client);
+                return Ok(signed_in_response(state, req_headers, &token, "/"));
+            }
+            Some(false) => {
+                viewer_match.get_or_insert(srv);
+            }
+            None => {}
+        }
+    }
+    let Some(srv) = viewer_match else {
+        if unavailable {
+            return Ok(login_error(
+                "Octistat could not reach the Plex server to check this sign-in. Try again later",
+            ));
+        }
+        state.login_guard.record_failure(client);
+        return Ok(login_error(
+            "This Plex account has no access to the connected Plex server",
+        ));
+    };
+    if !state.db.allow_viewer_login()? {
+        state.login_guard.record_failure(client);
+        return Ok(login_error(VIEWERS_REFUSED));
+    }
+    let id = account.user_id(srv, false);
+    let token = start_session(state, "plex", &srv.id, &id, &account.username, false)?;
+    state.login_guard.record_success(client);
+    let dest = format!("/users/{}", url_enc(&id));
+    Ok(signed_in_response(state, req_headers, &token, &dest))
 }
 
 /// Records a verified Ferrofin / Jellyfin account in `users` and opens a session for it.
@@ -591,27 +755,43 @@ fn start_media_session(
     } else {
         "jellyfin"
     };
+    start_session(
+        state,
+        origin,
+        auth_res.server_id.as_deref().unwrap_or(&srv.id),
+        &auth_res.user_id,
+        &auth_res.username,
+        auth_res.is_admin,
+    )
+}
+
+/// Records a verified account in `users` and opens a session for it.
+fn start_session(
+    state: &AppState,
+    origin: &str,
+    server_id: &str,
+    user_id: &str,
+    username: &str,
+    is_admin: bool,
+) -> anyhow::Result<String> {
     let _ = state.db.upsert_user(&crate::models::TrackedUser {
-        user_id: auth_res.user_id.clone(),
-        server_id: auth_res.server_id.clone().unwrap_or_else(|| srv.id.clone()),
-        username: auth_res.username.clone(),
+        user_id: user_id.to_owned(),
+        server_id: server_id.to_owned(),
+        username: username.to_owned(),
         friendly_name: None,
         email: None,
         origin: origin.to_string(),
         is_current_server_user: true,
-        is_admin: auth_res.is_admin,
+        is_admin,
         is_active: true,
         merged_into: None,
         created_at: chrono::Utc::now(),
         last_seen_at: Some(chrono::Utc::now()),
         is_demo: false,
     });
-    state.db.create_media_sso_session(
-        &auth_res.username,
-        &auth_res.user_id,
-        auth_res.is_admin,
-        origin,
-    )
+    state
+        .db
+        .create_media_sso_session(username, user_id, is_admin, origin)
 }
 
 fn signed_in_response(
@@ -630,9 +810,9 @@ async fn action_toggle_viewer_login(State(state): State<AppState>) -> Result<Red
     let cur = state.db.allow_viewer_login()?;
     state.db.set_allow_viewer_login(!cur)?;
     let msg = if !cur {
-        "Enabled personal timeline sign-in for non-admin Ferrofin / Jellyfin users"
+        "Enabled personal timeline sign-in for non-admin media server users"
     } else {
-        "Restricted sign-in to Ferrofin / Jellyfin Administrators only"
+        "Restricted sign-in to administrators only"
     };
     Ok(redirect_with_flash("/import", msg))
 }
@@ -652,7 +832,13 @@ async fn action_logout(State(state): State<AppState>, req_headers: HeaderMap) ->
 // ============================================================================
 
 async fn partial_live(State(state): State<AppState>) -> Html<String> {
-    Html(crate::ui::overview::render_live_panel(&state.engine.active_streams()).into_string())
+    Html(
+        crate::ui::overview::render_live_panel(
+            &state.engine.active_streams(),
+            state.db.time_zone(),
+        )
+        .into_string(),
+    )
 }
 
 async fn page_overview(
@@ -665,7 +851,7 @@ async fn page_overview(
     let servers = state.db.list_servers()?;
     let active = state.engine.active_streams();
 
-    let body = render_overview(&analytics, &active, &health);
+    let body = render_overview(&analytics, &active, &health, state.db.time_zone());
     let markup = render_shell(
         &PageShell {
             title: "Overview",
@@ -692,7 +878,7 @@ async fn page_users(
     let health = state.db.health()?;
     let servers = state.db.list_servers()?;
 
-    let body = render_users_directory(&directory, range);
+    let body = render_users_directory(&directory, range, state.db.time_zone());
     let markup = render_shell(
         &PageShell {
             title: "Users",
@@ -734,7 +920,7 @@ async fn page_user_detail(
 
     let page_title = format!("{} · Timeline", detail.user.display_name());
     let base_path = format!("/users/{}?days={depth}", url_enc(&detail.user.user_id));
-    let body = render_user_detail(&detail, is_admin_view);
+    let body = render_user_detail(&detail, is_admin_view, state.db.time_zone());
     let markup = render_shell(
         &PageShell {
             title: &page_title,
@@ -803,7 +989,7 @@ async fn page_media_dossier(
 
     let page_title = &dossier.title;
     let base_path = format!("/media?title={}", url_enc(&dossier.title));
-    let body = render_media_dossier_page(&dossier);
+    let body = render_media_dossier_page(&dossier, state.db.time_zone());
     let markup = render_shell(
         &PageShell {
             title: page_title,
@@ -830,7 +1016,7 @@ async fn page_telemetry(
     let health = state.db.health()?;
     let servers = state.db.list_servers()?;
 
-    let body = render_telemetry_observatory(&data);
+    let body = render_telemetry_observatory(&data, state.db.time_zone());
     let markup = render_shell(
         &PageShell {
             title: "Network",
@@ -907,7 +1093,14 @@ async fn page_history(
     let servers = state.db.list_servers()?;
     let range = filter.range.unwrap_or(TimeRange::All);
 
-    let body = render_history_page(&sessions, total, &users, &filter, is_admin_view);
+    let body = render_history_page(
+        &sessions,
+        total,
+        &users,
+        &filter,
+        is_admin_view,
+        state.db.time_zone(),
+    );
     let markup = render_shell(
         &PageShell {
             title: "History",
@@ -946,6 +1139,7 @@ async fn page_import(
         &api_tokens,
         allow_viewers,
         state.db.count_overlong_sessions()?,
+        state.db.time_zone(),
     );
     let markup = render_shell(
         &PageShell {
@@ -1552,8 +1746,9 @@ async fn action_upsert_server(
             srv.name
         ),
         (Err(err), _) => format!(
-            "Saved '{}'. Live polling failed ({err:#}). Check the server URL and API key. Octistat will retry automatically.",
-            srv.name
+            "Saved '{}'. Live polling failed ({err:#}). Check the server URL and API key. Octistat will retry automatically{}.",
+            srv.name,
+            loopback_hint(&srv.url)
         ),
     };
     Ok(redirect_with_flash("/import", &msg))
@@ -1667,7 +1862,13 @@ async fn action_stop_stream(
                 }
                 return Ok(redirect_with_flash("/", "Sent stream stop command"));
             }
-            Err(e) => return Ok(redirect_with_flash("/", &format!("Stop failed: {e}"))),
+            Err(e) => {
+                // Shows what is really playing, in case the stream ended or got a new ID.
+                if srv.enabled {
+                    let _ = state.engine.poll_server_sessions(&srv).await;
+                }
+                return Ok(redirect_with_flash("/", &format!("Stop failed: {e}")));
+            }
         }
     }
     Ok(redirect_with_flash("/", "Server not found"))
@@ -1807,6 +2008,31 @@ async fn action_optimize_db(State(state): State<AppState>) -> Result<Redirect, A
     Ok(redirect_with_flash(
         "/import",
         "Checkpointed WAL journal, ran query planner ANALYZE, and compacted SQLite storage",
+    ))
+}
+
+#[derive(Deserialize)]
+struct TimeZoneForm {
+    time_zone: String,
+}
+
+async fn action_set_time_zone(
+    State(state): State<AppState>,
+    Form(form): Form<TimeZoneForm>,
+) -> Result<Redirect, AppError> {
+    let Some(zone) = parse_time_zone(&form.time_zone) else {
+        return Ok(redirect_with_flash(
+            "/import",
+            &format!(
+                "Unknown time zone '{}'. Use a name from the list, such as America/Denver",
+                form.time_zone.trim()
+            ),
+        ));
+    };
+    state.db.set_time_zone(zone)?;
+    Ok(redirect_with_flash(
+        "/import",
+        &format!("Time zone set to {}", zone_label(zone)),
     ))
 }
 

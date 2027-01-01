@@ -26,6 +26,7 @@ use crate::models::{
 mod plex;
 mod posters;
 
+pub use plex::{PlexAccount, PlexPin};
 pub use posters::Poster;
 
 /// After 15 minutes of continuous server outage, finalize any lingering live streams
@@ -40,6 +41,9 @@ const RECONNECT_STITCH_WINDOW_SECS: i64 = 90;
 pub struct TelemetryEngine {
     db: Database,
     http: Client,
+    /// Never follows redirects by itself, for requests that carry somebody's credentials.
+    http_direct: Client,
+    plex_tv: Arc<str>,
     active_streams: Arc<RwLock<Vec<ActiveStream>>>,
     tracker: Arc<Mutex<SessionTracker>>,
     events_tx: broadcast::Sender<String>,
@@ -134,6 +138,30 @@ pub struct MediaAuthResult {
     pub server_id: Option<String>,
 }
 
+/// Why a media server did not confirm a username and password.
+#[derive(Debug)]
+pub enum SignInError {
+    Invalid,
+    /// The server knows the account, but one of its rules keeps it out.
+    NotAllowed,
+    /// The server gave no usable answer, which says nothing about the credentials.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for SignInError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "Invalid Jellyfin/Ferrofin username or password",
+            Self::NotAllowed => {
+                "Jellyfin/Ferrofin does not allow this account to sign in here. It may be disabled, or limited by device, time of day, remote access or number of sessions"
+            }
+            Self::Unavailable(reason) => reason,
+        })
+    }
+}
+
+impl std::error::Error for SignInError {}
+
 #[derive(Debug, Clone)]
 struct ParsedSessionDto {
     id: String,
@@ -201,12 +229,19 @@ struct GenreLookup {
 
 impl TelemetryEngine {
     pub fn new(db: Database) -> Self {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Duration::from_secs(30))
-            .user_agent(concat!("Octistat/", env!("CARGO_PKG_VERSION")))
+        let builder = || {
+            Client::builder()
+                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .pool_idle_timeout(Duration::from_secs(30))
+                .tcp_keepalive(Duration::from_secs(30))
+                .user_agent(concat!("Octistat/", env!("CARGO_PKG_VERSION")))
+        };
+        let http_direct = builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("Failed to build HTTP client");
+        let http = builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 5 {
                     return attempt.error("too many redirects");
@@ -243,6 +278,8 @@ impl TelemetryEngine {
         Self {
             db,
             http,
+            http_direct,
+            plex_tv: plex::PLEX_TV.into(),
             active_streams: Arc::new(RwLock::new(initial_active)),
             tracker: Arc::new(Mutex::new(SessionTracker {
                 active: initial_map,
@@ -678,10 +715,11 @@ impl TelemetryEngine {
         server_url: &str,
         username: &str,
         password: &str,
-    ) -> Result<MediaAuthResult> {
+    ) -> Result<MediaAuthResult, SignInError> {
+        let unavailable = |reason: &str| SignInError::Unavailable(reason.to_owned());
         let base = server_url.trim().trim_end_matches('/');
         if base.is_empty() {
-            anyhow::bail!("Server URL cannot be empty");
+            return Err(unavailable("Server URL cannot be empty"));
         }
         let url = format!("{base}/Users/AuthenticateByName");
         // Use matching Client/Device/DeviceId so returned AccessTokens remain valid for background polling!
@@ -691,43 +729,76 @@ impl TelemetryEngine {
             "\""
         );
 
-        let resp = self
-            .http
-            .post(&url)
-            .header("Authorization", client_hdr)
-            .header("X-Emby-Authorization", client_hdr)
-            .json(&serde_json::json!({
-                "Username": username.trim(),
-                "Pw": password,
-            }))
-            .send()
-            .await
-            .with_context(|| format!("Could not reach Jellyfin/Ferrofin server at {base}"))?;
+        let credentials = serde_json::json!({
+            "Username": username.trim(),
+            "Pw": password,
+        });
+        let mut url =
+            reqwest::Url::parse(&url).map_err(|_| unavailable("Server URL is not valid"))?;
+        let mut hops = 0;
+        let resp = loop {
+            let resp = self
+                .http_direct
+                .post(url.clone())
+                .header("Authorization", client_hdr)
+                .header("X-Emby-Authorization", client_hdr)
+                .json(&credentials)
+                .send()
+                .await
+                .map_err(|_| {
+                    SignInError::Unavailable(format!(
+                        "Could not reach Jellyfin/Ferrofin server at {base}{}",
+                        crate::security::loopback_hint(base)
+                    ))
+                })?;
+            if !resp.status().is_redirection() {
+                break resp;
+            }
+            // HTTP clients turn a POST into a GET after a 301 or 302, so polling works through a
+            // redirecting proxy while sign-in fails. Repeat the POST, but only to the same host
+            // and never from HTTPS to HTTP, because it carries a password.
+            hops += 1;
+            url = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|to| url.join(to).ok())
+                .filter(|to| {
+                    hops <= 5
+                        && to.host_str() == url.host_str()
+                        && (to.scheme() == "https" || to.scheme() == url.scheme())
+                        && crate::security::validate_outbound_http_url(to.as_str()).is_ok()
+                })
+                .ok_or_else(|| {
+                    SignInError::Unavailable(format!(
+                        "{base} redirects sign-ins elsewhere. Use the server's final address"
+                    ))
+                })?;
+        };
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            || resp.status() == reqwest::StatusCode::FORBIDDEN
-        {
-            anyhow::bail!("Invalid Jellyfin/Ferrofin username or password");
-        }
-        if !resp.status().is_success() {
-            anyhow::bail!(
-                "Server returned HTTP {} from /Users/AuthenticateByName",
-                resp.status()
-            );
+        match resp.status() {
+            reqwest::StatusCode::UNAUTHORIZED => return Err(SignInError::Invalid),
+            reqwest::StatusCode::FORBIDDEN => return Err(SignInError::NotAllowed),
+            status if !status.is_success() => {
+                return Err(SignInError::Unavailable(format!(
+                    "Server returned HTTP {status} from /Users/AuthenticateByName"
+                )));
+            }
+            _ => {}
         }
 
         let parsed: Value = resp
             .json()
             .await
-            .context("Unexpected JSON from /Users/AuthenticateByName")?;
+            .map_err(|_| unavailable("Unexpected JSON from /Users/AuthenticateByName"))?;
 
         let user_obj = parsed
             .get("User")
             .or_else(|| parsed.get("user"))
-            .ok_or_else(|| anyhow::anyhow!("Missing User object in /Users/AuthenticateByName"))?;
+            .ok_or_else(|| unavailable("Missing User object in /Users/AuthenticateByName"))?;
 
         let raw_uid = val_str(user_obj, &["Id", "id"])
-            .ok_or_else(|| anyhow::anyhow!("Missing User.Id in /Users/AuthenticateByName"))?;
+            .ok_or_else(|| unavailable("Missing User.Id in /Users/AuthenticateByName"))?;
         let uname = val_str(user_obj, &["Name", "name", "Username", "username"])
             .unwrap_or_else(|| username.trim().to_string());
 
@@ -746,13 +817,13 @@ impl TelemetryEngine {
             .unwrap_or(false);
 
         if is_disabled {
-            anyhow::bail!("This Jellyfin/Ferrofin account is disabled");
+            return Err(SignInError::NotAllowed);
         }
 
         let access_token =
             val_str(&parsed, &["AccessToken", "accessToken", "Token", "token"]).unwrap_or_default();
         if access_token.is_empty() {
-            anyhow::bail!("Server did not return an AccessToken");
+            return Err(unavailable("Server did not return an AccessToken"));
         }
 
         let server_id = val_str(&parsed, &["ServerId", "serverId", "server_id"]);

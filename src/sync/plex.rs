@@ -2,8 +2,42 @@
 //! Plex streams share checkpointing, reconnect stitching and history with Jellyfin and Ferrofin.
 
 use super::*;
+use crate::ui::overview::url_enc;
 
 const PRODUCT: &str = "Plex";
+pub(super) const PLEX_TV: &str = "https://plex.tv";
+const SETTING_PLEX_CLIENT: &str = "plex_client_id";
+
+/// A sign-in at plex.tv that is waiting for somebody to confirm it. Keep `code` out of logs.
+#[derive(Clone)]
+pub struct PlexPin {
+    pub id: i64,
+    pub code: String,
+}
+
+/// Who signed in at plex.tv, and the machine identifiers of the servers they can use.
+pub struct PlexAccount {
+    id: String,
+    pub username: String,
+    /// Machine identifier, and whether this account owns the server.
+    servers: Vec<(String, bool)>,
+}
+
+impl PlexAccount {
+    /// Whether this account owns the server, or `None` without access to it.
+    pub fn owns(&self, machine_id: &str) -> Option<bool> {
+        self.servers
+            .iter()
+            .find(|(id, _)| id == machine_id)
+            .map(|(_, owned)| *owned)
+    }
+
+    /// The ID that recorded streams and synced accounts of this server use. A server numbers its
+    /// owner 1 and everybody else like plex.tv does.
+    pub fn user_id(&self, server: &MediaServer, owned: bool) -> String {
+        scoped_id(&server.id, if owned { "1" } else { &self.id })
+    }
+}
 
 /// Plex numbers accounts, items and libraries per server (the owner is always account 1), so
 /// every ID is scoped to its server before it reaches tables keyed by ID alone.
@@ -197,9 +231,129 @@ fn parse_session(server_id: &str, entry: &Value) -> Option<ParsedSessionDto> {
 }
 
 impl TelemetryEngine {
+    /// Uses another address in place of plex.tv, for tests.
+    pub fn with_plex_tv(mut self, url: &str) -> Self {
+        self.plex_tv = url.into();
+        self
+    }
+
+    /// The name plex.tv knows this installation by. Made up once.
+    fn plex_client_id(&self) -> Result<String> {
+        self.db
+            .setting_or_insert(SETTING_PLEX_CLIENT, &uuid::Uuid::new_v4().to_string())
+    }
+
+    /// Sends a request to plex.tv. Errors leave out the address, because it can hold a PIN code.
+    async fn plex_tv_json(
+        &self,
+        request: reqwest::RequestBuilder,
+        token: Option<&str>,
+    ) -> Result<Value> {
+        let mut request = request
+            .header("Accept", "application/json")
+            .header("X-Plex-Client-Identifier", self.plex_client_id()?)
+            .header("X-Plex-Product", "Octistat")
+            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"));
+        if let Some(token) = token {
+            let mut token = reqwest::header::HeaderValue::from_str(token)
+                .map_err(|_| anyhow::anyhow!("plex.tv sent an unusable token"))?;
+            token.set_sensitive(true);
+            request = request.header("X-Plex-Token", token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+            .context("Unable to reach plex.tv")?;
+        if !response.status().is_success() {
+            anyhow::bail!("plex.tv answered with HTTP {}", response.status());
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| e.without_url())
+            .context("Unexpected answer from plex.tv")
+    }
+
+    /// Starts a sign-in at plex.tv. Returns its PIN and the page to confirm it on, which sends
+    /// the browser to `return_url` afterwards.
+    pub async fn start_plex_sign_in(&self, return_url: &str) -> Result<(PlexPin, String)> {
+        let request = self
+            .http_direct
+            .post(format!("{}/api/v2/pins", self.plex_tv))
+            .query(&[("strong", "true")]);
+        let body = self.plex_tv_json(request, None).await?;
+        let pin = PlexPin {
+            id: val_i64(&body, &["id"]).context("plex.tv sent no PIN")?,
+            code: text(&body, &["code"]).context("plex.tv sent no PIN")?,
+        };
+        let client = self.plex_client_id()?;
+        let query = [
+            ("clientID", client.as_str()),
+            ("code", &pin.code),
+            ("forwardUrl", return_url),
+            ("context[device][product]", "Octistat"),
+        ]
+        .map(|(key, value)| format!("{}={}", url_enc(key), url_enc(value)))
+        .join("&");
+        Ok((pin, format!("https://app.plex.tv/auth#?{query}")))
+    }
+
+    /// The account that confirmed a PIN, or `None` while nobody has. Its token is used for these
+    /// lookups only and never kept.
+    pub async fn finish_plex_sign_in(&self, pin: &PlexPin) -> Result<Option<PlexAccount>> {
+        let request = self
+            .http_direct
+            .get(format!("{}/api/v2/pins/{}", self.plex_tv, pin.id))
+            .query(&[("code", &pin.code)]);
+        let claimed = self.plex_tv_json(request, None).await?;
+        let Some(token) = text(&claimed, &["authToken"]) else {
+            return Ok(None);
+        };
+        let get = |path: &str| self.http_direct.get(format!("{}{path}", self.plex_tv));
+        let user = self.plex_tv_json(get("/api/v2/user"), Some(&token)).await?;
+        let resources = self
+            .plex_tv_json(
+                get("/api/v2/resources").query(&[("includeHttps", "1")]),
+                Some(&token),
+            )
+            .await?;
+        let servers = resources
+            .as_array()
+            .context("Unexpected list of servers from plex.tv")?
+            .iter()
+            .filter(|r| {
+                text(r, &["provides"]).is_some_and(|p| p.split(',').any(|p| p.trim() == "server"))
+            })
+            .filter_map(|r| {
+                Some((
+                    text(r, &["clientIdentifier"])?,
+                    val_bool(r, &["owned"]) == Some(true),
+                ))
+            })
+            .collect();
+        Ok(Some(PlexAccount {
+            id: text(&user, &["id"]).context("plex.tv named no account")?,
+            username: text(&user, &["username", "title"]).unwrap_or_else(|| "Plex user".to_owned()),
+            servers,
+        }))
+    }
+
     fn plex_get(&self, server: &MediaServer, path: &str) -> reqwest::RequestBuilder {
+        self.plex_request(reqwest::Method::GET, server, path)
+    }
+
+    fn plex_request(
+        &self,
+        method: reqwest::Method,
+        server: &MediaServer,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
         self.http
-            .get(format!("{}{path}", server.url.trim_end_matches('/')))
+            .request(
+                method,
+                format!("{}{path}", server.url.trim_end_matches('/')),
+            )
             .header("Accept", "application/json")
             .header("X-Plex-Token", server.api_key.trim())
             .header("X-Plex-Client-Identifier", "octistat-01")
@@ -211,7 +365,17 @@ impl TelemetryEngine {
         self.plex_get(server, path)
             .send()
             .await
-            .with_context(|| format!("Failed connecting to Plex at {path}"))?
+            .map_err(|err| {
+                let reason = if err.is_connect() {
+                    format!(
+                        "No connection to {}, so the token was not checked. Check the address, and that a firewall lets Octistat reach it",
+                        server.url
+                    )
+                } else {
+                    format!("Failed connecting to Plex at {path}")
+                };
+                anyhow::Error::new(err.without_url()).context(reason)
+            })?
             .error_for_status()
             .with_context(|| format!("HTTP error from Plex at {path}"))?
             .json()
@@ -362,15 +526,27 @@ impl TelemetryEngine {
         server: &MediaServer,
         session_id: &str,
     ) -> Result<()> {
-        self.plex_get(server, "/status/sessions/terminate")
+        let response = self
+            .plex_request(reqwest::Method::POST, server, "/status/sessions/terminate")
             .query(&[
                 ("sessionId", session_id),
                 ("reason", "Stopped by the server administrator"),
             ])
             .send()
-            .await?
-            .error_for_status()
-            .context("Plex rejected the stop command. Ending streams may require Plex Pass")?;
+            .await
+            .map_err(|err| err.without_url())
+            .context("Unable to reach Plex")?;
+        // Plex gives each of these statuses its own meaning for this command.
+        match response.status() {
+            status if status.is_success() => {}
+            reqwest::StatusCode::UNAUTHORIZED => anyhow::bail!(
+                "Plex refused. The account that owns the server needs Plex Pass, and Octistat needs that account's token. A viewer's Plex Pass does not count"
+            ),
+            reqwest::StatusCode::NOT_FOUND => {
+                anyhow::bail!("This stream has already ended, or Plex gave it a new ID. Try again")
+            }
+            status => anyhow::bail!("Plex answered with HTTP {status}"),
+        }
         Ok(())
     }
 }

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
+use chrono_tz::Tz;
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::identity::map_tracked_user;
@@ -40,8 +41,10 @@ impl Database {
     /// If live data exists near `Utc::now()`, uses `Utc::now()`. If the database holds an imported
     /// historical archive (e.g., from Tautulli or Jellystat), anchors relative windows to the latest
     /// recorded session so charts immediately display the active window of that dataset.
-    pub fn anchor_now(&self) -> Result<DateTime<Utc>> {
-        let now = Utc::now();
+    /// It carries the chosen time zone, which decides where days begin.
+    pub fn anchor_now(&self) -> Result<DateTime<Tz>> {
+        let zone = self.time_zone();
+        let now = Utc::now().with_timezone(&zone);
         let max_epoch: Option<i64> = self.with_conn(|conn| {
             Ok(conn
                 .query_row("SELECT MAX(ended_epoch) FROM playback_sessions", [], |r| {
@@ -52,7 +55,7 @@ impl Database {
         })?;
 
         if let Some(epoch) = max_epoch
-            && let Some(latest) = Utc.timestamp_opt(epoch, 0).single()
+            && let Some(latest) = zone.timestamp_opt(epoch, 0).single()
             && (now - latest) > Duration::hours(36)
         {
             return Ok(latest);
@@ -113,7 +116,7 @@ impl Database {
         let (daily_stacks, activity_by_month) = build_activity_stacks(&sessions, anchor, range);
 
         // Sparklines (last 14 buckets from daily_stacks or last 14 days)
-        let spark_days = build_daily_stacks(&sessions, anchor.date_naive(), 14);
+        let spark_days = build_daily_stacks(&sessions, anchor, 14);
         let plays_sparkline: Vec<f64> = spark_days.iter().map(|d| d.play_count as f64).collect();
         let watch_sparkline: Vec<f64> = spark_days
             .iter()
@@ -124,7 +127,7 @@ impl Database {
         let mut users_by_day: BTreeMap<NaiveDate, BTreeSet<&str>> = BTreeMap::new();
         let mut direct_by_day: BTreeMap<NaiveDate, (i64, i64)> = BTreeMap::new();
         for s in &sessions {
-            let d = s.started_at.date_naive();
+            let d = local_day(s.started_at, anchor.timezone());
             users_by_day.entry(d).or_default().insert(&s.user_id);
             let entry = direct_by_day.entry(d).or_insert((0, 0));
             entry.1 += 1;
@@ -149,12 +152,12 @@ impl Database {
             })
             .collect();
 
-        let (weekday_hour_matrix, hourly_clock_secs) = build_time_matrices(&sessions);
+        let (weekday_hour_matrix, hourly_clock_secs) =
+            build_time_matrices(&sessions, anchor.timezone());
 
         // 365-day calendar always loads 365 days ending at anchor so the full year calendar is dense
         let year_start = (anchor - Duration::days(365)).timestamp();
-        let calendar_days =
-            self.load_daily_watch_calendar(year_start, anchor.date_naive(), None)?;
+        let calendar_days = self.load_daily_watch_calendar(year_start, anchor, None)?;
 
         // Reconstruct concurrency & bandwidth curve from session intervals
         let (concurrency_series, peak_concurrent_streams, peak_bandwidth_mbps) =
@@ -324,7 +327,7 @@ impl Database {
                 is_admin,
                 fallback_last_seen,
                 &user_sessions,
-                anchor.date_naive(),
+                anchor,
             );
             out.push(row);
         }
@@ -443,13 +446,13 @@ impl Database {
             user.is_admin,
             user.last_seen_at,
             &session_refs,
-            anchor.date_naive(),
+            anchor,
         );
 
         // Streaks across all-time user calendar
         let year_start = (anchor - Duration::days(365)).timestamp();
         let calendar_days =
-            self.load_daily_watch_calendar(year_start, anchor.date_naive(), Some(&canonical_id))?;
+            self.load_daily_watch_calendar(year_start, anchor, Some(&canonical_id))?;
         let (current_streak_days, longest_streak_days) = compute_streaks(&calendar_days);
 
         let total_data_gb = estimate_data_gb(&sessions);
@@ -463,13 +466,11 @@ impl Database {
         let (daily_stacks, activity_by_month) = build_activity_stacks(&sessions, anchor, range);
 
         // Build per-user 24h Swimlane Gantt Timeline for configurable depth (14..60 days)
-        let swimlane_days = build_user_swimlanes(
-            &sessions,
-            anchor.date_naive(),
-            swimlane_days_limit.clamp(7, 90),
-        );
+        let swimlane_days =
+            build_user_swimlanes(&sessions, anchor, swimlane_days_limit.clamp(7, 90));
 
-        let (weekday_hour_matrix, hourly_clock_secs) = build_time_matrices(&sessions);
+        let (weekday_hour_matrix, hourly_clock_secs) =
+            build_time_matrices(&sessions, anchor.timezone());
         // Matches the transcode share shown beside it, which ignores estimated plays.
         let recorded: Vec<PlaybackSession> = sessions
             .iter()
@@ -491,7 +492,7 @@ impl Database {
         let completion_funnel = build_completion_funnel(&sessions);
         let (network_split, endpoints) = build_endpoint_audit(&sessions, 10);
         let (top_movies, top_series) = build_top_titles(&sessions, 8);
-        let binge_chains = detect_binge_chains(&sessions);
+        let binge_chains = detect_binge_chains(&sessions, anchor.timezone());
 
         let preferences = self.preferences(&sessions)?;
         let mut recent_sessions = sessions;
@@ -963,6 +964,7 @@ impl Database {
             .filter(|_| filter.date.is_none() && filter.month.is_none())
             .map(|r| compute_window_epochs(anchor, r).0)
             .unwrap_or(0);
+        let zone = anchor.timezone();
 
         self.with_conn(|conn| {
             let mut where_clauses = vec!["started_epoch >= ?1".to_string()];
@@ -1012,15 +1014,15 @@ impl Database {
                 ));
             }
             if let Some(date) = filter.date {
-                let (start, end) = utc_day_bounds(date);
+                let (start, end) = day_bounds(date, zone);
                 values.push(rusqlite::types::Value::Integer(start));
                 where_clauses.push(format!("started_epoch >= ?{}", values.len()));
                 values.push(rusqlite::types::Value::Integer(end));
                 where_clauses.push(format!("started_epoch < ?{}", values.len()));
             } else if let Some(month) = filter.month {
                 let start_date = month_start(month);
-                let (start, _) = utc_day_bounds(start_date);
-                let (end, _) = utc_day_bounds(next_month(start_date));
+                let (start, _) = day_bounds(start_date, zone);
+                let (end, _) = day_bounds(next_month(start_date), zone);
                 values.push(rusqlite::types::Value::Integer(start));
                 where_clauses.push(format!("started_epoch >= ?{}", values.len()));
                 values.push(rusqlite::types::Value::Integer(end));
@@ -1149,42 +1151,25 @@ impl Database {
     fn load_daily_watch_calendar(
         &self,
         start_epoch: i64,
-        end_date: NaiveDate,
+        anchor: DateTime<Tz>,
         user_id: Option<&str>,
     ) -> Result<Vec<(NaiveDate, i64)>> {
+        let (zone, end_date) = (anchor.timezone(), anchor.date_naive());
         let map = self.with_conn(|conn| {
             let mut m = HashMap::<NaiveDate, i64>::new();
-            let (sql, bind_user) = if user_id.is_some() {
-                (
-                    "SELECT substr(started_at, 1, 10) AS d, COALESCE(SUM(duration_secs), 0) FROM playback_sessions WHERE user_id = ?1 AND started_epoch >= ?2 GROUP BY d",
-                    true,
-                )
-            } else {
-                (
-                    "SELECT substr(started_at, 1, 10) AS d, COALESCE(SUM(duration_secs), 0) FROM playback_sessions WHERE started_epoch >= ?1 GROUP BY d",
-                    false,
-                )
-            };
-            let mut stmt = conn.prepare(sql)?;
-            if bind_user {
-                let rows = stmt.query_map(params![user_id.unwrap_or_default(), start_epoch], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })?;
-                for r in rows {
-                    let (ds, secs) = r?;
-                    if let Ok(d) = NaiveDate::parse_from_str(&ds, "%Y-%m-%d") {
-                        m.insert(d, secs);
-                    }
-                }
-            } else {
-                let rows = stmt.query_map(params![start_epoch], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })?;
-                for r in rows {
-                    let (ds, secs) = r?;
-                    if let Ok(d) = NaiveDate::parse_from_str(&ds, "%Y-%m-%d") {
-                        m.insert(d, secs);
-                    }
+            // Days of every zone begin on a quarter of an hour, so these sums never span two.
+            let mut stmt = conn.prepare(
+                "SELECT started_epoch / 900 * 900 AS quarter, COALESCE(SUM(duration_secs), 0)
+                 FROM playback_sessions
+                 WHERE started_epoch >= ?1 AND (?2 IS NULL OR user_id = ?2) GROUP BY quarter",
+            )?;
+            let rows = stmt.query_map(params![start_epoch, user_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (quarter, secs) = r?;
+                if let Some(at) = zone.timestamp_opt(quarter, 0).single() {
+                    *m.entry(at.date_naive()).or_insert(0) += secs;
                 }
             }
             Ok(m)
@@ -1255,7 +1240,7 @@ fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaybackSession>
     })
 }
 
-fn compute_window_epochs(anchor: DateTime<Utc>, range: TimeRange) -> (i64, Option<i64>) {
+fn compute_window_epochs(anchor: DateTime<Tz>, range: TimeRange) -> (i64, Option<i64>) {
     if let Some(days) = range.days() {
         let start = (anchor - Duration::days(days)).timestamp();
         let prev = (anchor - Duration::days(days * 2)).timestamp();
@@ -1291,13 +1276,13 @@ fn estimate_data_gb(sessions: &[PlaybackSession]) -> f64 {
     total_bytes / 1_073_741_824.0
 }
 
-fn chart_span_days(range: TimeRange, sessions: &[PlaybackSession], anchor: DateTime<Utc>) -> i64 {
+fn chart_span_days(range: TimeRange, sessions: &[PlaybackSession], anchor: DateTime<Tz>) -> i64 {
     if let Some(days) = range.days() {
         days
     } else {
         sessions
             .iter()
-            .map(|session| session.started_at.date_naive())
+            .map(|session| local_day(session.started_at, anchor.timezone()))
             .min()
             .map(|earliest| (anchor.date_naive() - earliest).num_days().max(0) + 1)
             .unwrap_or(60)
@@ -1306,30 +1291,37 @@ fn chart_span_days(range: TimeRange, sessions: &[PlaybackSession], anchor: DateT
 
 fn build_activity_stacks(
     sessions: &[PlaybackSession],
-    anchor: DateTime<Utc>,
+    anchor: DateTime<Tz>,
     range: TimeRange,
 ) -> (Vec<DailyMediaStack>, bool) {
     let span_days = chart_span_days(range, sessions, anchor);
     if range == TimeRange::All && span_days > 180 {
-        (build_monthly_stacks(sessions, anchor.date_naive()), true)
+        (build_monthly_stacks(sessions, anchor), true)
     } else {
-        (
-            build_daily_stacks(sessions, anchor.date_naive(), span_days),
-            false,
-        )
+        (build_daily_stacks(sessions, anchor, span_days), false)
     }
 }
 
-fn utc_day_bounds(date: NaiveDate) -> (i64, i64) {
-    let start = date
-        .and_hms_opt(0, 0, 0)
-        .map(|dt| Utc.from_utc_datetime(&dt).timestamp())
-        .unwrap_or(0);
-    let end = (date + Duration::days(1))
-        .and_hms_opt(0, 0, 0)
-        .map(|dt| Utc.from_utc_datetime(&dt).timestamp())
-        .unwrap_or(start);
-    (start, end)
+fn local_day(at: DateTime<Utc>, zone: Tz) -> NaiveDate {
+    at.with_timezone(&zone).date_naive()
+}
+
+/// The first moment of a day. Where clocks jump over midnight, the day begins right after the gap.
+fn day_start(date: NaiveDate, zone: Tz) -> DateTime<Utc> {
+    let midnight = date.and_time(chrono::NaiveTime::MIN);
+    (0..=96)
+        .find_map(|quarter| {
+            zone.from_local_datetime(&(midnight + Duration::minutes(15 * quarter)))
+                .earliest()
+        })
+        .map_or_else(|| midnight.and_utc(), |at| at.with_timezone(&Utc))
+}
+
+fn day_bounds(date: NaiveDate, zone: Tz) -> (i64, i64) {
+    (
+        day_start(date, zone).timestamp(),
+        day_start(date + Duration::days(1), zone).timestamp(),
+    )
 }
 
 fn month_start(date: NaiveDate) -> NaiveDate {
@@ -1344,10 +1336,14 @@ fn next_month(date: NaiveDate) -> NaiveDate {
     }
 }
 
-fn build_monthly_stacks(sessions: &[PlaybackSession], end_date: NaiveDate) -> Vec<DailyMediaStack> {
+fn build_monthly_stacks(
+    sessions: &[PlaybackSession],
+    anchor: DateTime<Tz>,
+) -> Vec<DailyMediaStack> {
+    let (zone, end_date) = (anchor.timezone(), anchor.date_naive());
     let start = sessions
         .iter()
-        .map(|session| month_start(session.started_at.date_naive()))
+        .map(|session| month_start(local_day(session.started_at, zone)))
         .min()
         .unwrap_or_else(|| month_start(end_date));
     let end = month_start(end_date);
@@ -1369,7 +1365,7 @@ fn build_monthly_stacks(sessions: &[PlaybackSession], end_date: NaiveDate) -> Ve
     }
 
     for session in sessions {
-        let month = month_start(session.started_at.date_naive());
+        let month = month_start(local_day(session.started_at, zone));
         if let Some(entry) = map.get_mut(&month) {
             entry.play_count += 1;
             match session.media_type {
@@ -1386,9 +1382,10 @@ fn build_monthly_stacks(sessions: &[PlaybackSession], end_date: NaiveDate) -> Ve
 
 fn build_daily_stacks(
     sessions: &[PlaybackSession],
-    end_date: NaiveDate,
+    anchor: DateTime<Tz>,
     num_days: i64,
 ) -> Vec<DailyMediaStack> {
+    let (zone, end_date) = (anchor.timezone(), anchor.date_naive());
     let days = num_days.max(7);
     let mut map: BTreeMap<NaiveDate, DailyMediaStack> = BTreeMap::new();
     for i in (0..days).rev() {
@@ -1407,7 +1404,7 @@ fn build_daily_stacks(
     }
 
     for s in sessions {
-        let d = s.started_at.date_naive();
+        let d = local_day(s.started_at, zone);
         if let Some(entry) = map.get_mut(&d) {
             entry.play_count += 1;
             match s.media_type {
@@ -1422,12 +1419,13 @@ fn build_daily_stacks(
     map.into_values().collect()
 }
 
-fn build_time_matrices(sessions: &[PlaybackSession]) -> ([[i64; 24]; 7], [i64; 24]) {
+fn build_time_matrices(sessions: &[PlaybackSession], zone: Tz) -> ([[i64; 24]; 7], [i64; 24]) {
     let mut matrix = [[0i64; 24]; 7];
     let mut clock = [0i64; 24];
     for s in sessions {
-        let wd = s.started_at.weekday().num_days_from_monday() as usize;
-        let hr = s.started_at.hour() as usize;
+        let started = s.started_at.with_timezone(&zone);
+        let wd = started.weekday().num_days_from_monday() as usize;
+        let hr = started.hour() as usize;
         matrix[wd][hr] += s.duration_secs;
         clock[hr] += s.duration_secs;
     }
@@ -1645,8 +1643,9 @@ fn build_user_directory_row(
     is_admin: bool,
     fallback_last_seen: Option<DateTime<Utc>>,
     sessions: &[&PlaybackSession],
-    anchor_date: NaiveDate,
+    anchor: DateTime<Tz>,
 ) -> UserDirectoryRow {
+    let (zone, anchor_date) = (anchor.timezone(), anchor.date_naive());
     let play_count = sessions.len() as i64;
     let total_watch_secs: i64 = sessions.iter().map(|s| s.duration_secs).sum();
     let avg_session_secs = if play_count > 0 {
@@ -1693,8 +1692,8 @@ fn build_user_directory_row(
         if recorded == 0 || !s.is_estimated() {
             *devices.entry(s.device_name.as_str()).or_insert(0) += s.duration_secs.max(1);
         }
-        hours[s.started_at.with_timezone(&Local).hour() as usize] += s.duration_secs.max(1);
-        *day_secs.entry(s.started_at.date_naive()).or_insert(0) += s.duration_secs;
+        hours[s.started_at.with_timezone(&zone).hour() as usize] += s.duration_secs.max(1);
+        *day_secs.entry(local_day(s.started_at, zone)).or_insert(0) += s.duration_secs;
     }
 
     let top_client = clients
@@ -1761,17 +1760,18 @@ fn build_user_directory_row(
 /// Automatically splits sessions that cross midnight across consecutive dates.
 fn build_user_swimlanes(
     sessions: &[PlaybackSession],
-    anchor_date: NaiveDate,
+    anchor: DateTime<Tz>,
     max_days: usize,
 ) -> Vec<UserSwimlaneDay> {
+    let (zone, anchor_date) = (anchor.timezone(), anchor.date_naive());
     let mut by_day: BTreeMap<NaiveDate, (i64, BTreeSet<i64>, Vec<TimelineSegment>)> =
         BTreeMap::new();
 
     for s in sessions {
-        let start = s.started_at;
+        let start = s.started_at.with_timezone(&zone);
         // Ensure visible minimum block width even for short audio tracks
-        let effective_end = if s.ended_at > start {
-            s.ended_at
+        let effective_end = if s.ended_at > s.started_at {
+            s.ended_at.with_timezone(&zone)
         } else {
             start + Duration::seconds(s.duration_secs.max(120))
         };
@@ -1779,10 +1779,7 @@ fn build_user_swimlanes(
         let mut cursor = start;
         while cursor < effective_end {
             let day = cursor.date_naive();
-            let next_midnight_naive = (day + Duration::days(1))
-                .and_hms_opt(0, 0, 0)
-                .unwrap_or_default();
-            let next_midnight = Utc.from_utc_datetime(&next_midnight_naive);
+            let next_midnight = day_start(day + Duration::days(1), zone).with_timezone(&zone);
             let seg_end = effective_end.min(next_midnight);
 
             let start_min = cursor.hour() as f64 * 60.0
@@ -1890,7 +1887,7 @@ fn build_user_swimlanes(
     days
 }
 
-fn detect_binge_chains(sessions: &[PlaybackSession]) -> Vec<BingeChain> {
+fn detect_binge_chains(sessions: &[PlaybackSession], zone: Tz) -> Vec<BingeChain> {
     let mut grouped: BTreeMap<(NaiveDate, String), Vec<&PlaybackSession>> = BTreeMap::new();
     for s in sessions {
         if s.media_type == MediaType::Episode
@@ -1898,7 +1895,7 @@ fn detect_binge_chains(sessions: &[PlaybackSession]) -> Vec<BingeChain> {
             && !show.trim().is_empty()
         {
             grouped
-                .entry((s.started_at.date_naive(), show.clone()))
+                .entry((local_day(s.started_at, zone), show.clone()))
                 .or_default()
                 .push(s);
         }
@@ -1963,7 +1960,7 @@ fn compute_streaks(calendar_days: &[(NaiveDate, i64)]) -> (i64, i64) {
 /// Works seamlessly on live Jellyfin/Ferrofin sessions AND imported Jellystat / Tautulli archives.
 fn compute_concurrency_curve(
     sessions: &[PlaybackSession],
-    anchor: DateTime<Utc>,
+    anchor: DateTime<Tz>,
     range: TimeRange,
 ) -> (Vec<ConcurrencyPoint>, i64, f64) {
     // Exact sweep-line peak concurrency across all sessions in range
@@ -2057,7 +2054,8 @@ fn compute_concurrency_curve(
             max_m = max_m.max(cm);
         }
 
-        let ts = Utc
+        let ts = anchor
+            .timezone()
             .timestamp_opt(b_start + bucket_secs / 2, 0)
             .single()
             .unwrap_or(anchor);
@@ -2069,7 +2067,8 @@ fn compute_concurrency_curve(
 
         points.push(ConcurrencyPoint {
             label,
-            timestamp: ts,
+            date: ts.date_naive(),
+            timestamp: ts.with_timezone(&Utc),
             total_streams: max_s,
             transcode_streams: max_tc,
             total_mbps: (max_m * 10.0).round() / 10.0,

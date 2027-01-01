@@ -1,3 +1,4 @@
+use chrono_tz::Tz;
 use maud::{Markup, html};
 
 use crate::charts::{
@@ -28,7 +29,7 @@ pub(crate) fn transcode_pill(pct: Option<f64>) -> Markup {
     html! { span class=(class) { (format!("{pct:.0}%")) } }
 }
 
-pub fn render_users_directory(users: &[UserDirectoryRow], range: TimeRange) -> Markup {
+pub fn render_users_directory(users: &[UserDirectoryRow], range: TimeRange, zone: Tz) -> Markup {
     let (assigned, unassigned): (Vec<_>, Vec<_>) =
         users.iter().partition(|u| u.is_current_server_user);
     // Before any current user exists, collapsing would leave the directory empty.
@@ -55,7 +56,7 @@ pub fn render_users_directory(users: &[UserDirectoryRow], range: TimeRange) -> M
                             th { "Avg Completion" }
                             th { "Media Mix" }
                             th { "Transcode" }
-                            th title="Local time on the Octistat server" { "Peak Hour (local)" }
+                            th title=(crate::ui::layout::zone_label(zone)) { "Peak Hour" }
                             th { "Top Client & Device" }
                             th { "14d Activity" }
 
@@ -369,7 +370,7 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
 }
 
 /// Deep Per-User Analytics & Multi-Timeline Command Page (`/users/{id}`)
-pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool) -> Markup {
+pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zone: Tz) -> Markup {
     let u = &detail.summary;
 
     html! {
@@ -452,7 +453,7 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool) -> 
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { "Playback timeline" }
-                    div class="panel-sub" { "Exact chronological start→end playback blocks across the 24-hour clock. Red border = Transcode · Amber border = Direct Stream" }
+                    div class="panel-sub" { "Exact chronological start→end playback blocks across the 24-hour clock (" (crate::ui::layout::zone_label(zone)) "). Red border = Transcode · Amber border = Direct Stream" }
                 }
                 div class="chart-legend-inline mono" {
                     span { span class="swatch-dot" style=(format!("background:{}", MediaType::Episode.color())) {} "Episode" }
@@ -709,9 +710,9 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool) -> 
                             div style="display:flex; flex-direction:column; gap:3px; min-width:240px; flex:1;" {
                                 div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;" {
                                     span class="mono" style="color:var(--cyan); font-size:12px; font-weight:600;" {
-                                        (s.started_at.format("%Y-%m-%d %H:%M"))
+                                        (s.started_at.with_timezone(&zone).format("%Y-%m-%d %H:%M"))
                                         " → "
-                                        (s.ended_at.format("%H:%M"))
+                                        (s.ended_at.with_timezone(&zone).format("%H:%M"))
                                     }
                                     span class=(media_type_pill(s.media_type)) { (s.media_type.as_str()) }
                                     span class="pill pill-slate" { (s.source_badge()) }

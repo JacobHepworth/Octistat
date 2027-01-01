@@ -1,9 +1,10 @@
+use chrono_tz::Tz;
 use maud::{Markup, html};
 
 use crate::charts::fmt_duration_short;
 use crate::db::queries::HistoryFilter;
 use crate::models::{PlaybackSession, TrackedUser};
-use crate::ui::layout::fmt_int;
+use crate::ui::layout::{fmt_int, zone_label};
 use crate::ui::overview::url_enc;
 
 pub fn render_history_page(
@@ -12,6 +13,7 @@ pub fn render_history_page(
     users: &[TrackedUser],
     filter: &HistoryFilter,
     is_admin_view: bool,
+    zone: Tz,
 ) -> Markup {
     let cur_user = filter.user_id.as_deref().unwrap_or("all");
     let cur_mt = filter.media_type.as_deref().unwrap_or("all");
@@ -56,9 +58,17 @@ pub fn render_history_page(
     };
 
     let period_label = if let Some(date) = filter.date {
-        format!("Sessions that started on {} UTC.", date.format("%Y-%m-%d"))
+        format!(
+            "Sessions that started on {} ({}).",
+            date.format("%Y-%m-%d"),
+            zone_label(zone)
+        )
     } else if let Some(month) = filter.month.filter(|_| filter.date.is_none()) {
-        format!("Sessions that started in {} UTC.", month.format("%B %Y"))
+        format!(
+            "Sessions that started in {} ({}).",
+            month.format("%B %Y"),
+            zone_label(zone)
+        )
     } else if !is_admin_view {
         "Your own playback. Exports include up to 5,000 unfiltered sessions.".to_string()
     } else {
@@ -89,7 +99,7 @@ pub fn render_history_page(
                         input id="history-1" type="text" name="q" value=(cur_q) placeholder="e.g. Severance, Apple TV, HEVC...";
                     }
                     div class="field" {
-                        label for="history-date" { "Day (UTC)" }
+                        label for="history-date" { "Day (" (zone_label(zone)) ")" }
                         input id="history-date" type="date" name="date" value=(cur_date);
                     }
                     details open[(cur_user,cur_mt,cur_pm,cur_src)!=("all","all","all","all") || !cur_date.is_empty() || !cur_month.is_empty()] {
@@ -149,7 +159,7 @@ pub fn render_history_page(
 
             div class="panel-body-tight table-scroll" {
                 table class="data-table history" {
-                    thead {tr { @for col in ["Title","Viewer","Started (UTC)","Playback","Progress"] { th {(col)} } }}
+                    thead {tr { @for col in ["Title","Viewer","Started","Playback","Progress"] { th title=[(col == "Started").then(|| zone_label(zone))] {(col)} } }}
                     tbody {
                         @if sessions.is_empty() {tr {td colspan="5" {"No matching sessions. " a class="row-link" href="/history" {"Clear filters"}}}}
                         @for s in sessions {
@@ -177,7 +187,7 @@ pub fn render_history_page(
                                     }
                                 }
                                 td {a class="row-link" href=(format!("/users/{}",url_enc(&s.user_id))) {(s.username)}}
-                                td {(s.started_at.format("%Y-%m-%d %H:%M"))}
+                                td {(s.started_at.with_timezone(&zone).format("%Y-%m-%d %H:%M"))}
                                 td {(s.play_method.label())}
                                 td {(fmt_duration_short(s.duration_secs)) " · " (format!("{:.0}%",s.percent_complete))}
                             }

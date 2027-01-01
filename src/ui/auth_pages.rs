@@ -57,6 +57,7 @@ pub fn render_setup_page(
                             div class="field" {
                                 label for="auth_pages-1" { "Server URL" }
                                 input id="auth_pages-1" type="url" name="server_url" placeholder="http://192.168.1.10:8096" required autofocus;
+                                small { "In Docker, use the server's network address. localhost would mean Octistat's own container." }
                             }
                             div class="grid-2" style="gap:10px;" {
                                 div class="field" {
@@ -133,8 +134,9 @@ pub fn render_login_page(
     servers: &[MediaServer],
     allow_viewer_login: bool,
 ) -> Markup {
-    // Plex servers cannot verify a username and password.
+    // Plex servers cannot verify a username and password. Their accounts sign in at plex.tv.
     let server_sign_in = servers.iter().any(|s| !s.is_plex());
+    let plex_sign_in = servers.iter().any(MediaServer::is_plex);
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -151,7 +153,7 @@ pub fn render_login_page(
                         h1 class="line" { (render_octopus_icon(38)) "Sign in to Octistat" }
                     }
                     div class="panel-body" style="padding:20px; display:flex; flex-direction:column; gap:14px;" {
-                        @if server_sign_in {
+                        @if server_sign_in || plex_sign_in {
                             p style="font-size:12.5px; color:var(--text-muted);" {
                                 "Sign in with a connected media server account."
                                 @if allow_viewer_login {
@@ -181,7 +183,8 @@ pub fn render_login_page(
                             }
                             div class="field" {
                                 label for="auth_pages-11" { "Password" }
-                                input id="auth_pages-11" type="password" name="password" required autocomplete="current-password";
+                                input id="auth_pages-11" type="password" name="password" required[!server_sign_in] autocomplete="current-password";
+                                // Jellyfin accounts can have no password.
                             }
                             button type="submit" class="btn btn-primary" style="margin-top:4px; padding:9px;" {
                                 @if server_sign_in {
@@ -189,6 +192,12 @@ pub fn render_login_page(
                                 } @else {
                                     "Sign In"
                                 }
+                            }
+                        }
+
+                        @if plex_sign_in {
+                            a href="/login/plex" class="btn" style="padding:9px; justify-content:center; text-align:center;" {
+                                "Sign In with Plex"
                             }
                         }
                     }

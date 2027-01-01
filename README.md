@@ -30,7 +30,7 @@ cd Octistat
 docker compose up -d --build
 ```
 
-Open [initial setup](http://localhost:8097/setup). Copy the one-time setup token from `docker compose logs octistat`, then sign in with a Jellyfin or Ferrofin administrator account, or create a local administrator for Plex and offline archives. Use a server address reachable from the container. Inside the container, `localhost` points to Octistat itself.
+Open [initial setup](http://localhost:8097/setup). Copy the one-time setup token from `docker compose logs octistat`, then sign in with a Jellyfin or Ferrofin administrator account, or create a local administrator for Plex and offline archives. Use a server address reachable from the container. Inside the container, `localhost` points to Octistat itself. For a server on the same computer, use its network address or `http://host.docker.internal:8096`.
 
 Compose builds the image locally, publishes port `8097` on `127.0.0.1` only, and stores `/data/octistat.db` in the `octistat_data` volume. Set `OCTISTAT_PORT` to change the host port. Use `docker compose logs -f octistat` to follow startup and `docker compose down` to stop the service. Keep the named volume when upgrading.
 
@@ -55,15 +55,17 @@ Open [Overview](http://127.0.0.1:8097/). This command disables sign-in for the l
 
 ## Connect Plex
 
-1. On the setup page, open **Set up a local administrator instead** and create an account. Plex accounts live on plex.tv, so they cannot sign in to Octistat. Skip this step if you already have an administrator.
+1. On the setup page, open **Set up a local administrator instead** and create an account. Plex accounts can sign in once the server is connected, but cannot complete setup. Skip this step if you already have an administrator.
 2. Find your server's `X-Plex-Token` with [Plex's instructions](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/). Use the server owner's token.
 3. Under **Settings → Server connections**, enter the server URL, such as `http://192.168.1.10:32400`, and the token. Choose **Plex** or leave **Auto-Detect** selected.
 
 Octistat then records live Plex streams alongside your other servers, including progress, pauses, play method, codecs, bitrate, transcode speed, client, and address. It also syncs accounts, libraries, and genres.
 
+**Sign In with Plex** then appears on the sign-in page. It opens plex.tv, and Octistat checks that the account owns the connected server or has access to it. The owner sees the whole server, and everyone else sees only their own timeline. Plex tokens used for signing in are never stored. Octistat must be able to reach plex.tv and the Plex server.
+
 A few things work differently on Plex:
 
-- **Stop** uses Plex's own terminate command, which may require Plex Pass. Plex has no on-screen message command, so that control is hidden.
+- **Stop** uses Plex's own terminate command, which requires Plex Pass on the account that owns the server. Plex has no on-screen message command, so that control is hidden.
 - During a transcode, resolution and bitrate describe the stream being delivered. The original codec is still shown.
 - Live recording starts when you connect. To add earlier Plex history, [import a Tautulli backup](#import-history). Do not import Tautulli sessions from after you connected, because Octistat records those separately and they would count twice.
 - The token grants access to your server. Octistat stores it in its database, so treat snapshots as private.
@@ -93,7 +95,7 @@ The same breakdown is available as `preferences` on `GET /api/v1/stats?range=30d
 
 **Popular movies and TV** ranks titles by number of viewers, then plays, in the selected period. Posters come from your connected Jellyfin or Ferrofin servers through Octistat, so your browser never contacts the media server or sees its API key. Titles imported from Plex or Tautulli get a poster when a connected Jellyfin or Ferrofin library has the same title. Anything else shows its name instead.
 
-Time ranges use rolling windows. Daily charts use UTC dates and can omit a partial day at the start of a window. Historical archives use their latest recorded activity as the reference when the last session is over 36 hours old.
+Time ranges use rolling windows. Days follow the time zone under **Settings → Time zone** and can omit a partial day at the start of a window. Historical archives use their latest recorded activity as the reference when the last session is over 36 hours old.
 
 ## Import history
 
@@ -143,7 +145,7 @@ To start recording before anyone opens the dashboard, pass one URL and API key p
 | Jellyfin | `JELLYFIN_URL` | `JELLYFIN_API_KEY` |
 | Plex | `PLEX_URL` | `PLEX_TOKEN` |
 
-Use the server base URL, including any reverse proxy path. Set `OCTISTAT_SERVER_NAME` for a custom label and `OCTISTAT_POLL_INTERVAL` for a polling interval in seconds. The default is 5 seconds and the allowed range is 2–120. Set `TZ`, for example `America/Denver`, to show each viewer's peak hour in your time zone. Charts and history dates use UTC.
+Use the server base URL, including any reverse proxy path. Set `OCTISTAT_SERVER_NAME` for a custom label and `OCTISTAT_POLL_INTERVAL` for a polling interval in seconds. The default is 5 seconds and the allowed range is 2–120. Choose your time zone under **Settings → Time zone**. It decides when days begin in charts and history filters and how times are shown, for everyone who signs in. Until you choose one, Octistat uses `TZ`, for example `America/Denver`, or UTC. Exports and the API keep timestamps in UTC.
 
 Each boot updates and enables the matching URL, so an environment key replaces any key saved in the dashboard. Remove the bootstrap settings after the first boot if you want later dashboard changes to persist. Sign in at `/login` with a Jellyfin or Ferrofin administrator account. With only Plex connected, recording starts right away, and you create a local administrator at `/setup` with the token from the server logs. Keep API keys out of source control.
 
@@ -160,8 +162,8 @@ Octistat checkpoints live playback to SQLite on each poll, updates history durin
 - Download a SQLite snapshot under **Settings → Database** for a complete backup. Treat snapshots, server keys, webhook URLs, user history, and exports as private.
 - History CSV and JSON exports contain up to 5,000 sessions independent of page filters. JSON includes users and account links. Keep a database snapshot for recovery.
 - Complete setup on a trusted network before making the dashboard reachable. Setup requires the one-time token from the server logs. Local administrator passwords must be at least 12 characters.
-- Sign in at `/login`. Failed sign-in attempts are rate-limited. Jellyfin and Ferrofin administrators see the whole server. Other accounts see only their own timeline, history and exports. To limit sign-in to administrators, turn off **User Personal Timeline Login** under Settings, which also ends open viewer sessions. Automation can use `X-Octistat-Key`.
-- Put HTTPS in front of any public URL. Set `OCTISTAT_TRUST_PROXY=1` when a reverse proxy supplies `X-Forwarded-Proto` and `X-Forwarded-For`. Set `OCTISTAT_SECURE_COOKIES=1` to always mark the session cookie `Secure`. Do not publish raw port `8097` to the internet, and never set `OCTISTAT_NO_AUTH` on a reachable instance.
+- Sign in at `/login`. Failed sign-in attempts are rate-limited. Jellyfin and Ferrofin administrators and the Plex server's owner see the whole server. Other accounts see only their own timeline, history and exports. To limit sign-in to administrators, turn off **User Personal Timeline Login** under Settings, which also ends open viewer sessions. Automation can use `X-Octistat-Key`.
+- Put HTTPS in front of any public URL. Set `OCTISTAT_TRUST_PROXY=1` when a reverse proxy supplies `X-Forwarded-Proto` and `X-Forwarded-For`. It must also pass on `Host` or set `X-Forwarded-Host`, so that Plex can send people back to the right address. Set `OCTISTAT_SECURE_COOKIES=1` to always mark the session cookie `Secure`. Do not publish raw port `8097` to the internet, and never set `OCTISTAT_NO_AUTH` on a reachable instance.
 
 ## Development
 

@@ -1748,13 +1748,14 @@ async fn plex_auto_detection_records_live_streams_end_to_end() {
             .is_some_and(|v| v == "plex-token");
         log.lock().unwrap().push((uri, authed));
         let path = req.uri().path().to_owned();
+        let posted = req.method() == "POST";
         let live = rx.borrow().clone();
         async move {
             let body = match path.as_str() {
                 "/identity" => json!({"machineIdentifier": "machine", "version": "1.41"}),
                 _ if !authed => return (StatusCode::UNAUTHORIZED, Json(Value::Null)),
                 "/status/sessions" => return (StatusCode::OK, Json(live)),
-                "/status/sessions/terminate" => json!({}),
+                "/status/sessions/terminate" if posted => json!({}),
                 "/accounts" => json!({"Account": [
                     {"id": 0, "name": ""}, {"id": 1, "name": "Alice"}, {"id": 77, "name": "Bob"}
                 ]}),
@@ -2547,9 +2548,10 @@ async fn overlong_sessions_are_limited_on_import_and_repaired_when_saved() {
 }
 
 #[test]
-fn viewer_rows_ignore_estimated_clients_and_use_local_peak_hour() {
-    use chrono::{Local, Timelike};
+fn viewer_rows_ignore_estimated_clients_and_use_the_chosen_zone() {
+    use chrono::Timelike;
     let db = Database::open_in_memory().unwrap();
+    db.set_time_zone(chrono_tz::Asia::Kathmandu).unwrap();
     let start = chrono::Utc::now() - chrono::Duration::hours(20);
     let add = |id: &str, user: &str, client: &str, device: &str, method, secs| {
         let mut s = history_session(id, start);
@@ -2586,7 +2588,10 @@ fn viewer_rows_ignore_estimated_clients_and_use_local_peak_hour() {
         (mixed.top_client.as_str(), mixed.top_device.as_str()),
         ("Plex for Roku", "Den")
     );
-    assert_eq!(mixed.peak_hour, start.with_timezone(&Local).hour() as usize);
+    assert_eq!(
+        mixed.peak_hour,
+        start.with_timezone(&chrono_tz::Asia::Kathmandu).hour() as usize
+    );
     let rebuilt = row("rebuilt");
     assert_eq!(rebuilt.transcode_pct, None);
     assert_eq!(
@@ -2670,4 +2675,634 @@ async fn stream_messages_report_whether_the_player_can_receive_them() {
             &json!({"Header": "Octistat Admin", "Text": "Dinner time"})
         );
     }
+}
+
+/// Answers sign-ins the way Jellyfin does. "kid" has no password, and a policy blocks "guest".
+fn strict_jellyfin() -> Router {
+    Router::new()
+        .route(
+            "/Users/AuthenticateByName",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                let client = headers["authorization"].to_str().unwrap();
+                assert!(client.starts_with("MediaBrowser ") && client.contains("DeviceId="));
+                let name = body["Username"].as_str().unwrap().to_lowercase();
+                let expected = if name == "kid" { "" } else { "right pw&+é" };
+                if !["boss", "alice", "kid", "guest"].contains(&name.as_str())
+                    || body["Pw"] != expected
+                {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                if name == "guest" {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                Ok(Json(json!({
+                    "User": {"Id": format!("{name}-id"), "Name": name,
+                             "Policy": {"IsAdministrator": name == "boss", "IsDisabled": false}},
+                    "AccessToken": "session-token", "ServerId": "mock"
+                })))
+            }),
+        )
+        .route("/Sessions", get(|| async { Json(json!([])) }))
+}
+
+fn app_with(servers: &[(&str, ServerKind)]) -> (Database, TelemetryEngine) {
+    let db = Database::open_in_memory().unwrap();
+    for (url, kind) in servers {
+        db.upsert_server(&MediaServer::new("Main".into(), url, "key".into(), *kind))
+            .unwrap();
+    }
+    let engine = TelemetryEngine::new(db.clone());
+    (db, engine)
+}
+
+const RIGHT_PW: &str = "password=right+pw%26%2B%C3%A9";
+
+#[tokio::test]
+async fn ordinary_and_passwordless_jellyfin_users_open_their_timeline() {
+    let url = serve_mock(Router::new().nest("/jellyfin", strict_jellyfin())).await;
+    // None of these accounts was ever synced. The address has a base path and a trailing slash.
+    let (db, engine) = app_with(&[(&format!("{url}/jellyfin/"), ServerKind::Auto)]);
+    let app = build_router(AppState::new(db, engine, true));
+
+    for (form, dest) in [
+        (format!("username=boss&{RIGHT_PW}"), "/"),
+        (format!("username=alice&{RIGHT_PW}"), "/users/alice-id"),
+        (format!("username=+ALICE+&{RIGHT_PW}"), "/users/alice-id"),
+        ("username=kid&password=".to_owned(), "/users/kid-id"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/login")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["location"], dest, "{form}");
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        let (status, _, body) = get_as(&app, cookie.split(';').next().unwrap(), dest).await;
+        assert_eq!(status, StatusCode::OK, "{form}: {body}");
+    }
+
+    // The browser must be able to submit the form without a password.
+    let page = get_text(&app, "/login").await;
+    let field = page
+        .split("<input")
+        .find(|s| s.contains("name=\"password\""));
+    let field = field.unwrap().split('>').next().unwrap();
+    assert!(!field.contains("required"), "{field}");
+}
+
+#[tokio::test]
+async fn sign_in_survives_a_redirecting_address() {
+    let real = serve_mock(strict_jellyfin()).await;
+    // A reverse proxy that sends everything to another port with a plain 301 or 302.
+    for code in [StatusCode::MOVED_PERMANENTLY, StatusCode::FOUND] {
+        let to = real.clone();
+        let front = serve_mock(Router::new().fallback(move |req: Request| {
+            let location = format!("{to}{}", req.uri());
+            async move { (code, [("location", location)]) }
+        }))
+        .await;
+        let (db, engine) = app_with(&[(&front, ServerKind::Jellyfin)]);
+        let server = db.list_servers().unwrap().remove(0);
+        assert_eq!(engine.poll_server_sessions(&server).await.unwrap(), 0);
+        let app = build_router(AppState::new(db, engine, true));
+        let form = format!("username=alice&{RIGHT_PW}");
+        assert_eq!(submit(&app, "/login", &form).await, "/users/alice-id");
+    }
+
+    // A password never follows a redirect to another host.
+    let to = real.replace("127.0.0.1", "localhost");
+    let front = serve_mock(Router::new().fallback(move |req: Request| {
+        let location = format!("{to}{}", req.uri());
+        async move { (StatusCode::TEMPORARY_REDIRECT, [("location", location)]) }
+    }))
+    .await;
+    let (db, engine) = app_with(&[(&front, ServerKind::Jellyfin)]);
+    let app = build_router(AppState::new(db, engine, true));
+    let dest = submit(&app, "/login", &format!("username=alice&{RIGHT_PW}")).await;
+    assert!(dest.contains("could%20not%20check"), "{dest}");
+}
+
+#[tokio::test]
+async fn refused_sign_ins_say_what_is_wrong() {
+    let url = serve_mock(strict_jellyfin()).await;
+    let (db, engine) = app_with(&[(&url, ServerKind::Jellyfin)]);
+    let app = build_router(AppState::new(db, engine, true));
+    let wrong = submit(&app, "/login", "username=alice&password=no").await;
+    assert!(wrong.contains("Invalid"), "{wrong}");
+    let blocked = submit(&app, "/login", &format!("username=guest&{RIGHT_PW}")).await;
+    assert!(blocked.contains("does%20not%20allow"), "{blocked}");
+
+    let (db, engine) = app_with(&[("http://127.0.0.1:1", ServerKind::Jellyfin)]);
+    let app = build_router(AppState::new(db, engine, true));
+    let down = submit(&app, "/login", &format!("username=alice&{RIGHT_PW}")).await;
+    assert!(down.contains("could%20not%20check"), "{down}");
+}
+
+/// A fake plex.tv and Plex server. `who` is the account that confirms the next PIN.
+struct FakePlex {
+    who: std::sync::Arc<std::sync::Mutex<&'static str>>,
+    machine: std::sync::Arc<std::sync::Mutex<&'static str>>,
+    urls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    tv: String,
+    server: String,
+}
+
+impl FakePlex {
+    async fn new() -> Self {
+        let who = std::sync::Arc::new(std::sync::Mutex::new(""));
+        let machine = std::sync::Arc::new(std::sync::Mutex::new("machine"));
+        let urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (log, account) = (urls.clone(), who.clone());
+        let tv = serve_mock(Router::new().fallback(move |req: Request| {
+            log.lock().unwrap().push(req.uri().to_string());
+            let client = req.headers()["x-plex-client-identifier"].clone();
+            assert!(client.len() == 36, "each installation has its own ID");
+            let token = req
+                .headers()
+                .get("x-plex-token")
+                .map(|v| v.to_str().unwrap().to_owned())
+                .unwrap_or_default();
+            let who = *account.lock().unwrap();
+            let call = format!("{} {}", req.method(), req.uri().path());
+            let query = req.uri().query().unwrap_or_default().to_owned();
+            async move {
+                let server = |id: &str, owned: bool| {
+                    json!({"clientIdentifier": id, "provides": "server", "owned": owned})
+                };
+                let body = match call.as_str() {
+                    "POST /api/v2/pins" => json!({"id": 42, "code": "pin-code", "authToken": null}),
+                    "GET /api/v2/pins/42" if query == "code=pin-code" => match who {
+                        "" => json!({"id": 42, "authToken": null}),
+                        _ => json!({"id": 42, "authToken": format!("secret-{who}")}),
+                    },
+                    "GET /api/v2/user" => match token.as_str() {
+                        "secret-olga" => json!({"id": 9001, "username": "olga"}),
+                        "secret-sam" => json!({"id": 77, "username": "sam"}),
+                        "secret-eve" => json!({"id": 78, "username": "eve"}),
+                        _ => return (StatusCode::UNAUTHORIZED, Json(Value::Null)),
+                    },
+                    "GET /api/v2/resources" => match token.as_str() {
+                        "secret-olga" => json!([server("machine", true)]),
+                        "secret-sam" => json!([server("other", true), server("machine", false)]),
+                        // Owns a server elsewhere, and a player that reuses the right ID.
+                        "secret-eve" => json!([server("other", true), {
+                            "clientIdentifier": "machine", "provides": "client,player", "owned": true
+                        }]),
+                        _ => return (StatusCode::UNAUTHORIZED, Json(Value::Null)),
+                    },
+                    _ => return (StatusCode::NOT_FOUND, Json(Value::Null)),
+                };
+                (StatusCode::OK, Json(body))
+            }
+        }))
+        .await;
+        let id = machine.clone();
+        let server = serve_mock(Router::new().route(
+            "/identity",
+            get(move || {
+                let id = *id.lock().unwrap();
+                async move { Json(json!({"MediaContainer": {"machineIdentifier": id}})) }
+            }),
+        ))
+        .await;
+        Self {
+            who,
+            machine,
+            urls,
+            tv,
+            server,
+        }
+    }
+
+    /// Goes through a whole sign-in. Returns where it ends and the cookies set there.
+    async fn sign_in(&self, app: &Router, who: &'static str) -> (String, Vec<String>) {
+        *self.who.lock().unwrap() = who;
+        let (url, visit) = plex_step(app, "/login/plex", "").await;
+        assert!(
+            url.starts_with("https://app.plex.tv/auth#?clientID="),
+            "{url}"
+        );
+        plex_step(app, "/login/plex/return", &visit[0]).await
+    }
+}
+
+/// Opens a sign-in address. Returns the redirect target and the cookies, without attributes.
+async fn plex_step(app: &Router, uri: &str, cookie: &str) -> (String, Vec<String>) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(uri)
+                .header("host", "stats.local:8097")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let cookies = response.headers().get_all("set-cookie").iter().map(|v| {
+        let cookie = v.to_str().unwrap();
+        assert!(cookie.contains("; HttpOnly; SameSite=Lax"), "{cookie}");
+        cookie.split(';').next().unwrap().to_owned()
+    });
+    (
+        response.headers()["location"].to_str().unwrap().to_owned(),
+        cookies.collect(),
+    )
+}
+
+#[tokio::test]
+async fn plex_owner_and_shared_users_sign_in_and_strangers_are_refused() {
+    let plex = FakePlex::new().await;
+    let (db, engine) = app_with(&[(&plex.server, ServerKind::Plex)]);
+    db.create_initial_admin("admin", "StrongPass123!").unwrap();
+    let server = db.list_servers().unwrap().remove(0);
+    for (id, title) in [("1", "Olga Secret"), ("77", "Sam Film")] {
+        let mut s = history_session(id, chrono::Utc::now() - chrono::Duration::hours(3));
+        s.user_id = format!("plex:{}:{id}", server.id);
+        s.item_name = title.into();
+        s.series_name = None;
+        assert!(db.insert_playback_session(&s).unwrap());
+    }
+    let app = build_router(AppState::new(
+        db.clone(),
+        engine.with_plex_tv(&plex.tv),
+        true,
+    ));
+    assert!(
+        get_text(&app, "/login")
+            .await
+            .contains("href=\"/login/plex\"")
+    );
+
+    // The owner sees everything. Plex servers know their owner as account 1.
+    let (dest, cookies) = plex.sign_in(&app, "olga").await;
+    assert_eq!(dest, "/");
+    let olga = cookies[0].clone();
+    assert!(olga.starts_with("octistat_session="));
+    assert_eq!(
+        cookies[1], "octistat_plex=",
+        "the finished visit is cleared"
+    );
+    let (_, _, body) = get_as(&app, &olga, "/history").await;
+    assert!(body.contains("Olga Secret") && body.contains("Sam Film"));
+
+    // A shared user sees what was recorded for them, and nothing else.
+    let (dest, cookies) = plex.sign_in(&app, "sam").await;
+    assert_eq!(dest, format!("/users/plex%3A{}%3A77", server.id));
+    let sam = &cookies[0];
+    for uri in [dest.as_str(), "/history", "/api/v1/export/history.json"] {
+        let (status, _, body) = get_as(&app, sam, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(body.contains("Sam Film") && !body.contains("Olga Secret"));
+    }
+    for uri in ["/", "/users", "/settings"] {
+        assert_eq!(get_as(&app, sam, uri).await.1, dest, "{uri}");
+    }
+    let (status, _, _) = get_as(&app, sam, "/api/v1/stats").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // No access to this server, or nobody confirmed the PIN.
+    for (who, reason) in [("eve", "no%20access"), ("", "did%20not%20confirm")] {
+        let (dest, cookies) = plex.sign_in(&app, who).await;
+        assert!(
+            dest.starts_with("/login?error=") && dest.contains(reason),
+            "{dest}"
+        );
+        assert_eq!(cookies, ["octistat_plex="]);
+    }
+    assert!(
+        !db.list_all_users()
+            .unwrap()
+            .iter()
+            .any(|u| u.username == "eve")
+    );
+
+    // Switching viewers off covers Plex too, and ends their sessions.
+    db.set_allow_viewer_login(false).unwrap();
+    assert_eq!(get_as(&app, sam, "/history").await.1, "/login");
+    assert!(plex.sign_in(&app, "sam").await.0.contains("viewer%20login"));
+    assert_eq!(plex.sign_in(&app, "olga").await.0, "/");
+
+    // Tokens stay out of addresses and the database, including its full snapshot.
+    assert!(
+        !plex
+            .urls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.contains("secret"))
+    );
+    let snapshot = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/export/octistat.db")
+                .header("cookie", &olga)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.status(), StatusCode::OK);
+    let bytes = to_bytes(snapshot.into_body(), 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    for secret in ["secret-olga", "secret-sam", "pin-code"] {
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+    }
+
+    // Another server answers at the saved address now, so access to the old one means nothing.
+    *plex.machine.lock().unwrap() = "replacement";
+    assert!(plex.sign_in(&app, "olga").await.0.contains("no%20access"));
+}
+
+#[tokio::test]
+async fn a_plex_visit_belongs_to_one_browser_and_works_once() {
+    let plex = FakePlex::new().await;
+    *plex.who.lock().unwrap() = "olga";
+    let (db, engine) = app_with(&[(&plex.server, ServerKind::Plex)]);
+    let engine = engine.with_plex_tv(&plex.tv);
+
+    // Without an administrator, setup comes first and Plex cannot skip it.
+    let app = build_router(AppState::new(db.clone(), engine.clone(), true));
+    for uri in ["/login/plex", "/login/plex/return"] {
+        assert_eq!(get_as(&app, "", uri).await.1, "/setup");
+    }
+    db.create_initial_admin("admin", "StrongPass123!").unwrap();
+
+    let (url, visit) = plex_step(&app, "/login/plex", "").await;
+    assert!(
+        url.contains("forwardUrl=http%3A%2F%2Fstats.local%3A8097%2Flogin%2Fplex%2Freturn"),
+        "{url}"
+    );
+    for cookie in ["", "octistat_plex=ocp_guess"] {
+        let (dest, _) = plex_step(&app, "/login/plex/return", cookie).await;
+        assert!(dest.contains("another%20browser"), "{dest}");
+    }
+    assert_eq!(
+        plex_step(&app, "/login/plex/return", &visit[0]).await.0,
+        "/"
+    );
+    let (again, _) = plex_step(&app, "/login/plex/return", &visit[0]).await;
+    assert!(again.contains("another%20browser"), "{again}");
+
+    // plex.tv is down, then no Plex server is connected.
+    let down = build_router(AppState::new(
+        db,
+        engine.with_plex_tv("http://127.0.0.1:1"),
+        true,
+    ));
+    let (dest, _) = plex_step(&down, "/login/plex", "").await;
+    assert!(dest.contains("could%20not%20reach%20Plex"), "{dest}");
+    let jellyfin = serve_mock(strict_jellyfin()).await;
+    let (db, engine) = app_with(&[(&jellyfin, ServerKind::Jellyfin)]);
+    let app = build_router(AppState::new(db, engine, true));
+    assert!(!get_text(&app, "/login").await.contains("/login/plex"));
+    let (dest, _) = plex_step(&app, "/login/plex", "").await;
+    assert!(dest.contains("No%20Plex%20server"), "{dest}");
+}
+
+#[tokio::test]
+async fn setup_explains_why_localhost_does_not_answer() {
+    let (db, engine) = app_with(&[]);
+    let app = build_router(AppState::new(db, engine, true));
+    for (url, hint) in [
+        ("http://localhost:1", true),
+        ("http://127.0.0.1:1", true),
+        ("http://[::1]:1", true),
+        ("http://nowhere.invalid:1", false),
+    ] {
+        let form = format!("server_url={url}&username=boss&password=pw");
+        let dest = submit(&app, "/setup/media-server", &form).await;
+        assert!(dest.contains("Could%20not%20reach"), "{dest}");
+        assert_eq!(dest.contains("its%20own%20container"), hint, "{dest}");
+    }
+}
+
+#[tokio::test]
+async fn addresses_copied_from_the_browser_connect_and_leak_no_token() {
+    let plex = serve_mock(Router::new().fallback(|req: Request| async move {
+        let ok = req.uri().query().is_none()
+            && req
+                .headers()
+                .get("x-plex-token")
+                .is_some_and(|v| v == "plex-token");
+        match req.uri().path() {
+            "/identity" => Json(json!({"MediaContainer": {"machineIdentifier": "m"}})),
+            "/status/sessions" if ok => Json(json!({"MediaContainer": {"size": 0}})),
+            other => panic!("unexpected request to {other}"),
+        }
+    }))
+    .await;
+    for copied in [
+        "",
+        "/",
+        "/web/index.html#!/media/abc",
+        "/library/metadata/12?checkFiles=1&X-Plex-Token=plex-token",
+        "/?X-Plex-Token=plex-token",
+    ] {
+        let (db, engine) = app_with(&[]);
+        let app = build_router(AppState::new(db.clone(), engine, false));
+        let url = format!("{plex}{copied}");
+        let url = url.replace('&', "%26").replace('#', "%23");
+        let form = format!("name=Plex&kind=plex&enabled=1&api_key=plex-token&url={url}");
+        let dest = submit(&app, "/api/v1/servers/upsert", &form).await;
+        assert!(dest.contains("Connected%20to"), "{copied}: {dest}");
+        assert!(!dest.contains("plex-token"), "{dest}");
+        assert_eq!(db.list_servers().unwrap()[0].url, plex, "{copied}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_plex_server_is_not_blamed_on_the_token() {
+    let (db, engine) = app_with(&[("http://127.0.0.1:1", ServerKind::Plex)]);
+    let server = db.list_servers().unwrap().remove(0);
+    let err = format!(
+        "{:#}",
+        engine.poll_server_sessions(&server).await.unwrap_err()
+    );
+    assert!(err.starts_with("No connection to http://127.0.0.1:1, so the token was not checked"));
+}
+
+#[tokio::test]
+async fn stopping_a_plex_stream_follows_the_documented_command() {
+    let url = serve_mock(Router::new().route(
+        "/status/sessions/terminate",
+        post(|headers: HeaderMap, uri: axum::http::Uri| async move {
+            let query = uri.query().unwrap();
+            if headers["x-plex-token"] != "key" || query.contains("sessionId=no-pass") {
+                StatusCode::UNAUTHORIZED
+            } else if query.contains("sessionId=live%2F1&reason=") {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        }),
+    ))
+    .await;
+    let (db, engine) = app_with(&[(&url, ServerKind::Plex)]);
+    let server = db.list_servers().unwrap().remove(0);
+    let app = build_router(AppState::new(db, engine, false));
+    for (session, expected) in [
+        ("live%2F1", "Sent%20stream%20stop"),
+        ("no-pass", "account%20that%20owns%20the%20server"),
+        ("gone", "already%20ended"),
+    ] {
+        let form = format!("server_id={}&session_id={session}", server.id);
+        let dest = submit(&app, "/api/v1/streams/stop", &form).await;
+        assert!(dest.contains(expected), "{session}: {dest}");
+    }
+}
+
+#[tokio::test]
+async fn days_and_times_follow_the_chosen_time_zone() {
+    let db = Database::open_in_memory().unwrap();
+    let at = |text: &str| text.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    for (key, started) in [
+        // 23:30 on 30 November in Denver, which is already December in UTC.
+        ("late", "2020-12-01T06:30:00Z"),
+        ("midnight", "2020-12-01T07:00:00Z"),
+        // Clocks went forward on 14 March 2021, so this day is 23 hours long.
+        ("short-first", "2021-03-14T07:00:00Z"),
+        ("short-last", "2021-03-15T05:59:59Z"),
+        ("short-after", "2021-03-15T06:00:00Z"),
+    ] {
+        let mut s = history_session(key, at(started));
+        s.user_id = "viewer".into();
+        db.insert_playback_session(&s).unwrap();
+    }
+    db.create_initial_admin("admin", "StrongPass123!").unwrap();
+    let app = build_router(AppState::new(
+        db.clone(),
+        TelemetryEngine::new(db.clone()),
+        false,
+    ));
+    let count = async |query: &str| {
+        let page = get_text(&app, &format!("/history?{query}")).await;
+        let end = page.find(" matching sessions").unwrap();
+        page[..end].rsplit('>').next().unwrap().to_owned()
+    };
+    assert_eq!(
+        count("month=2020-11").await,
+        "0",
+        "UTC until a zone is chosen"
+    );
+
+    let bad = submit(&app, "/api/v1/time-zone", "time_zone=Mars%2FBase").await;
+    assert!(bad.contains("Unknown%20time%20zone"), "{bad}");
+    assert_eq!(db.time_zone(), chrono_tz::UTC);
+    let ok = submit(&app, "/api/v1/time-zone", "time_zone=+america%2Fdenver+").await;
+    assert!(ok.contains("America%2FDenver"), "{ok}");
+    // A server-wide default never replaces a saved choice.
+    db.set_default_time_zone(chrono_tz::Asia::Tokyo).unwrap();
+    assert_eq!(db.time_zone(), chrono_tz::America::Denver);
+
+    for (query, expected) in [
+        ("month=2020-11", "1"),
+        ("date=2020-11-30", "1"),
+        ("date=2020-12-01", "1"),
+        ("date=2021-03-14", "2"),
+        ("date=2021-03-15", "1"),
+    ] {
+        assert_eq!(count(query).await, expected, "{query}");
+    }
+    let page = get_text(&app, "/history?date=2020-11-30").await;
+    assert!(page.contains("2020-11-30 23:30") && page.contains("America/Denver"));
+    assert!(
+        get_text(&app, "/settings")
+            .await
+            .contains(r#"value="America/Denver""#)
+    );
+
+    // Charts agree with the filters they link to.
+    let stats = db.overview_analytics(TimeRange::All).unwrap();
+    let day = |text: &str| text.parse::<chrono::NaiveDate>().unwrap();
+    let plays: Vec<_> = stats
+        .daily_stacks
+        .iter()
+        .filter(|d| d.play_count > 0)
+        .map(|d| (d.date, d.play_count))
+        .collect();
+    assert_eq!(plays[..1], [(day("2020-11-30"), 1)]);
+    assert!(stats.hourly_clock_secs[23] > 0 && stats.hourly_clock_secs[6] == 0);
+    let calendar: Vec<_> = stats
+        .calendar_days
+        .iter()
+        .filter(|d| d.1 > 0)
+        .map(|d| d.0)
+        .collect();
+    assert!(calendar.starts_with(&[day("2020-11-30"), day("2020-12-01")]));
+    let user = db
+        .user_detail_analytics_with_depth("viewer", TimeRange::All, 90)
+        .unwrap()
+        .unwrap();
+    let lane = user
+        .swimlane_days
+        .iter()
+        .find(|d| d.date == day("2020-11-30"));
+    assert_eq!(lane.unwrap().segments[0].start_minute_of_day, 1410.0);
+    assert_eq!(lane.unwrap().segments[0].started_label, "23:30");
+
+    // Exports stay in UTC, and viewers cannot change the setting.
+    let csv = get_text(&app, "/api/v1/export/history.csv").await;
+    assert!(csv.contains("2020-12-01T06:30:00+00:00"));
+    let token = db
+        .create_media_sso_session("viewer", "viewer", false, "jellyfin")
+        .unwrap();
+    let strict = build_router(AppState::new(db.clone(), TelemetryEngine::new(db), true));
+    let denied = strict
+        .oneshot(
+            Request::post("/api/v1/time-zone")
+                .header("cookie", format!("octistat_session={token}"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from("time_zone=UTC"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn time_zone_survives_a_restart_and_odd_midnights() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zone.db");
+    let beirut = chrono_tz::Asia::Beirut;
+    {
+        let db = Database::open(&path).unwrap();
+        db.set_default_time_zone(beirut).unwrap();
+        assert_eq!(db.time_zone(), beirut);
+    }
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.time_zone(), chrono_tz::UTC, "a default is not saved");
+    db.set_time_zone(beirut).unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.time_zone(), beirut);
+
+    // Midnight itself was skipped there on 28 March 2021. The session runs across the gap.
+    let start = "2021-03-27T21:30:00Z".parse().unwrap();
+    let mut s = history_session("gap", start);
+    s.user_id = "viewer".into();
+    s.ended_at = start + chrono::Duration::hours(1);
+    db.insert_playback_session(&s).unwrap();
+    let user = db
+        .user_detail_analytics_with_depth("viewer", TimeRange::All, 90)
+        .unwrap()
+        .unwrap();
+    let lanes: Vec<_> = user
+        .swimlane_days
+        .iter()
+        .filter(|d| !d.segments.is_empty())
+        .map(|d| (d.date.to_string(), d.segments[0].start_minute_of_day))
+        .collect();
+    assert_eq!(
+        lanes,
+        [("2021-03-28".into(), 60.0), ("2021-03-27".into(), 1410.0)]
+    );
 }

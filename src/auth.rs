@@ -52,6 +52,8 @@ pub struct AuthPrincipal {
     pub role: AuthRole,
     pub scoped_user_id: Option<String>,
     pub auth_provider: String,
+    /// The account that signed in, before combining.
+    pub account_user_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,8 +205,8 @@ impl Database {
             conn.execute(
                 "
                 INSERT INTO auth_sessions (
-                    token_hash, admin_id, username, role, scoped_user_id, auth_provider, created_at, expires_at
-                ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7)
+                    token_hash, admin_id, username, role, scoped_user_id, auth_provider, created_at, expires_at, account_user_id
+                ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                 ",
                 params![
                     token_hash,
@@ -214,6 +216,7 @@ impl Database {
                     provider_label,
                     now.to_rfc3339(),
                     expires.to_rfc3339(),
+                    media_user_id,
                 ],
             )?;
             conn.execute(
@@ -283,37 +286,39 @@ impl Database {
         Ok(Some(raw_session))
     }
 
-    /// Resolves a session cookie. Viewer sessions are rejected while viewer sign-in is disabled or
+    /// Resolves a session cookie. Sessions are rejected once their account may no longer sign in.
+    /// Viewer sessions are also rejected while viewer sign-in is disabled or
     /// when they have no user to be scoped to.
     pub fn validate_session_principal(&self, raw_token: &str) -> Result<Option<AuthPrincipal>> {
         let token_hash = hash_token(raw_token.trim());
         let now = Utc::now();
         let principal = self.with_conn(|conn| {
-            let row: Option<(String, String, Option<String>, String, String)> = conn
+            let row: Option<(AuthPrincipal, String)> = conn
                 .query_row(
                     "
                     SELECT s.username, s.role, COALESCE(u.merged_into, s.scoped_user_id),
-                           s.auth_provider, s.expires_at
+                           s.auth_provider, COALESCE(s.account_user_id, s.scoped_user_id), s.expires_at
                     FROM auth_sessions s
                     LEFT JOIN users u ON u.user_id = s.scoped_user_id
-                    WHERE s.token_hash = ?1
+                    LEFT JOIN users a ON a.user_id = COALESCE(s.account_user_id, s.scoped_user_id)
+                    WHERE s.token_hash = ?1 AND COALESCE(a.sign_in_allowed, 1) = 1
                     ",
                     params![token_hash],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        let principal = AuthPrincipal {
+                            username: r.get(0)?,
+                            role: AuthRole::from_db(&r.get::<_, String>(1)?),
+                            scoped_user_id: r.get(2)?,
+                            auth_provider: r.get(3)?,
+                            account_user_id: r.get(4)?,
+                        };
+                        Ok((principal, r.get(5)?))
+                    },
                 )
                 .optional()?;
-            if let Some((username, role_str, scoped_user_id, auth_provider, exp_str)) = row
-                && let Some(exp) = parse_dt_opt(&exp_str)
-                && exp > now
-            {
-                return Ok(Some(AuthPrincipal {
-                    username,
-                    role: AuthRole::from_db(&role_str),
-                    scoped_user_id,
-                    auth_provider,
-                }));
-            }
-            Ok(None)
+            Ok(row
+                .filter(|(_, expires)| parse_dt_opt(expires).is_some_and(|at| at > now))
+                .map(|(principal, _)| principal))
         })?;
 
         if let Some(p) = &principal

@@ -1,5 +1,6 @@
 pub mod identity;
 mod ip_history;
+mod people;
 pub mod queries;
 
 use std::path::{Path, PathBuf};
@@ -362,6 +363,8 @@ impl Database {
                 "ALTER TABLE auth_sessions ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'",
                 "ALTER TABLE media_servers ADD COLUMN last_error_at TEXT",
                 "ALTER TABLE user_identity_links ADD COLUMN via_user_id TEXT",
+                "ALTER TABLE users ADD COLUMN sign_in_allowed INTEGER NOT NULL DEFAULT 1",
+                "ALTER TABLE auth_sessions ADD COLUMN account_user_id TEXT",
                 "ALTER TABLE media_servers ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
             ] {
                 let _ = conn.execute(alter, []);
@@ -386,13 +389,14 @@ impl Database {
                         scoped_user_id TEXT,
                         auth_provider TEXT NOT NULL DEFAULT 'local',
                         created_at TEXT NOT NULL,
-                        expires_at TEXT NOT NULL
+                        expires_at TEXT NOT NULL,
+                        account_user_id TEXT
                     );
                     INSERT INTO auth_sessions_v3 (
-                        token_hash, admin_id, username, role, scoped_user_id, auth_provider, created_at, expires_at
+                        token_hash, admin_id, username, role, scoped_user_id, auth_provider, created_at, expires_at, account_user_id
                     )
                     SELECT token_hash, admin_id, COALESCE(username, 'admin'), COALESCE(role, 'admin'),
-                           scoped_user_id, COALESCE(auth_provider, 'local'), created_at, expires_at
+                           scoped_user_id, COALESCE(auth_provider, 'local'), created_at, expires_at, account_user_id
                     FROM auth_sessions;
                     DROP TABLE auth_sessions;
                     ALTER TABLE auth_sessions_v3 RENAME TO auth_sessions;

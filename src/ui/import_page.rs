@@ -3,7 +3,8 @@ use maud::{Markup, html};
 
 use crate::auth::ApiTokenRecord;
 use crate::models::{
-    DatabaseHealth, IdentityPatchbayData, ImportReport, MediaServer, WebhookConfig,
+    DatabaseHealth, IdentityPatchbayData, ImportReport, MediaServer, Person, SignInAccount,
+    WebhookConfig,
 };
 use crate::ui::layout::{fmt_bytes, fmt_int, render_appearance, zone_label};
 use crate::ui::users::{render_identity_patchbay, unassigned_account_count};
@@ -14,6 +15,7 @@ pub fn render_import_and_settings_page(
     servers: &[MediaServer],
     imports: &[ImportReport],
     patchbay: &IdentityPatchbayData,
+    people: &[Person],
     webhooks: &[WebhookConfig],
     api_tokens: &[ApiTokenRecord],
     allow_viewer_login: bool,
@@ -23,6 +25,7 @@ pub fn render_import_and_settings_page(
     html! {
         nav class="tabs" aria-label="Administration" {
             a href="#connections" {"Connections"}
+            a href="#people" {"User management"}
             a href="#notifications" {"Notifications"}
             a href="#keys" {"API keys"}
             a href="#appearance" {"Appearance"}
@@ -41,18 +44,7 @@ pub fn render_import_and_settings_page(
                         "Connect Jellyfin, Ferrofin or Plex servers for live session polling and user sync. Their accounts can also sign in here"
                     }
                 }
-                div style="display:flex; gap:8px; align-items:center;" {
-                    form method="post" action="/api/v1/auth/toggle-viewer-login" {
-                        button type="submit" class="btn btn-sm" title="Control whether non-admin media server users can log in to view their own personal stats & timeline" {
-                            @if allow_viewer_login {
-                                "✓ User Personal Timeline Login: ON"
-                            } @else {
-                                "✕ User Personal Timeline Login: OFF (Admins Only)"
-                            }
-                        }
-                    }
-                    span class="pill pill-slate" { (servers.len()) " CONFIGURED" }
-                }
+                span class="pill pill-slate" { (servers.len()) " CONFIGURED" }
             }
             div class="panel-body" style="display:flex; flex-direction:column; gap:14px;" {
                 form method="post" action="/api/v1/servers/upsert" class="form-grid" {
@@ -179,6 +171,8 @@ pub fn render_import_and_settings_page(
         }
 
         // 2. Webhooks & Programmatic API Tokens
+        (render_people(people, allow_viewer_login, zone))
+
         section class="grid-2" id="notifications" {
             div class="panel" {
                 div class="panel-head" {
@@ -488,6 +482,124 @@ pub fn render_import_and_settings_page(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Who can sign in, and with which accounts.
+fn render_people(people: &[Person], allow_viewer_login: bool, zone: Tz) -> Markup {
+    // Accounts not linked yet can be added to somebody else.
+    let free: Vec<&SignInAccount> = people.iter().filter_map(Person::only_account).collect();
+    html! {
+        section class="panel" id="people" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { "User management" }
+                    div class="panel-sub" {
+                        "Link a person's Jellyfin and Plex accounts, and choose which of them can sign in. Every account that can opens the same data"
+                    }
+                }
+                form method="post" action="/api/v1/auth/toggle-viewer-login" {
+                    button type="submit" class="btn btn-sm" {
+                        @if allow_viewer_login { "Limit sign-in to administrators" } @else { "Let everyone sign in" }
+                    }
+                }
+            }
+            @if !allow_viewer_login {
+                p class="panel-body sub" { "Only administrators can sign in right now, whatever is set below." }
+            }
+            @if people.is_empty() {
+                p class="panel-body sub" { "People appear here after a server syncs its users." }
+            }
+            @for person in people { (render_person(person, &free, zone)) }
+        }
+    }
+}
+
+fn render_person(person: &Person, free: &[&SignInAccount], zone: Tz) -> Markup {
+    html! {
+        details class="fold person" data-remember=(format!("person-{}", person.user_id)) {
+            summary {
+                (person.name)
+                @for a in &person.accounts {
+                    span class="pill" {
+                        (a.service()) (if a.sign_in_allowed { " sign-in on" } else { " sign-in off" })
+                    }
+                }
+                @if person.accounts.is_empty() { span class="pill" { "No sign-in" } }
+            }
+            div class="panel-body" {
+                @for a in &person.accounts {
+                    div class="account" {
+                        div {
+                            b { (a.service()) ": " (a.username) }
+                            @if a.is_admin { " " span class="pill" { "Administrator" } }
+                            small {
+                                @if let Some(server) = &a.server_name { (server) " · " }
+                                (fmt_int(a.plays)) (if a.plays == 1 { " play" } else { " plays" })
+                                @if let Some(seen) = a.last_seen_at {
+                                    " · Last active " (seen.with_timezone(&zone).format("%b %-d, %Y"))
+                                }
+                            }
+                        }
+                        div class="actions" {
+                            form method="post" action="/api/v1/users/sign-in" {
+                                input type="hidden" name="user_id" value=(a.user_id);
+                                input type="hidden" name="allowed" value=(if a.sign_in_allowed { "0" } else { "1" });
+                                button type="submit" class="btn btn-sm" aria-label=(format!("{} for {} {}", if a.sign_in_allowed { "Turn off sign-in" } else { "Turn on sign-in" }, a.service(), a.username)) {
+                                    (if a.sign_in_allowed { "Turn off sign-in" } else { "Turn on sign-in" })
+                                }
+                            }
+                            @if a.user_id != person.user_id {
+                                form method="post" action="/api/v1/users/unlink"
+                                    data-confirm=(format!("Unlink {} {}? Its plays go back to a separate profile.", a.service(), a.username)) {
+                                    input type="hidden" name="source_user_id" value=(a.user_id);
+                                    button type="submit" class="btn btn-sm" aria-label=(format!("Unlink {} {}", a.service(), a.username)) { "Unlink" }
+                                }
+                            }
+                        }
+                    }
+                }
+                @if person.imported_accounts > 0 {
+                    p class="sub" {
+                        "Includes history from " (person.imported_accounts) " more "
+                        (if person.imported_accounts == 1 { "profile" } else { "profiles" }) ", managed under "
+                        a href="#match-accounts" { "Match accounts" } "."
+                    }
+                }
+                @let field = format!("link-{}", person.user_id);
+                @if free.iter().any(|a| a.user_id != person.user_id) {
+                    form method="post" action="/api/v1/users/add-account" class="account-link" {
+                        input type="hidden" name="person_id" value=(person.user_id);
+                        div class="field" {
+                            label for=(field) { "Link another account" }
+                            select id=(field) name="account_id" required {
+                                option value="" { "Choose an account" }
+                                @for plex in [false, true] {
+                                    @let choices: Vec<_> = free.iter().filter(|a| a.is_plex == plex && a.user_id != person.user_id).collect();
+                                    @if !choices.is_empty() {
+                                        optgroup label=(choices[0].service()) {
+                                            @for a in choices {
+                                                option value=(a.user_id) {
+                                                    (a.username)
+                                                    @if let Some(server) = &a.server_name { " (" (server) ")" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        @if !person.accounts.is_empty() {
+                            label class="look-check" {
+                                input type="checkbox" name="only" value="1";
+                                "Make it their only sign-in"
+                            }
+                        }
+                        button type="submit" class="btn btn-primary" { "Link account" }
                     }
                 }
             }

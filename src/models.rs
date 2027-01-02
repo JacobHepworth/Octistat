@@ -269,6 +269,44 @@ impl TrackedUser {
     }
 }
 
+/// A person and the media server accounts they can sign in with.
+#[derive(Debug, Clone)]
+pub struct Person {
+    pub user_id: String,
+    pub name: String,
+    pub accounts: Vec<SignInAccount>,
+    /// Combined profiles that only hold history, such as Tautulli imports.
+    pub imported_accounts: usize,
+}
+
+impl Person {
+    /// The person's account, if it is their only one and could join somebody else.
+    pub fn only_account(&self) -> Option<&SignInAccount> {
+        match self.accounts.as_slice() {
+            [account] if account.user_id == self.user_id => Some(account),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SignInAccount {
+    pub user_id: String,
+    pub username: String,
+    pub is_plex: bool,
+    pub is_admin: bool,
+    pub sign_in_allowed: bool,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub server_name: Option<String>,
+    pub plays: i64,
+}
+
+impl SignInAccount {
+    pub fn service(&self) -> &'static str {
+        if self.is_plex { "Plex" } else { "Jellyfin" }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserIdentityLink {
     pub source_user_id: String,

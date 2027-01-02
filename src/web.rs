@@ -127,6 +127,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/users/patchbay", get(api_users_patchbay))
         .route("/api/v1/users/{id}", get(api_user_detail))
         .route("/api/v1/users/link", post(action_link_user))
+        .route("/api/v1/users/sign-in", post(action_set_sign_in))
+        .route("/api/v1/users/add-account", post(action_add_account))
         .route("/api/v1/users/layout", post(action_save_user_layout))
         .route("/api/v1/users/unlink", post(action_unlink_user))
         .route("/api/v1/users/batch-links", post(action_batch_links))
@@ -508,6 +510,8 @@ struct LoginForm {
     password: String,
 }
 
+const ACCOUNT_REFUSED: &str =
+    "Signing in with this account is turned off. Use your other account, or ask an administrator";
 const VIEWERS_REFUSED: &str = "Administrator account required (personal viewer login is disabled)";
 
 async fn action_login(
@@ -525,6 +529,7 @@ async fn action_login(
     //    access on any server wins, so a viewer match only counts once every server was tried.
     let servers = state.db.list_servers()?;
     let mut viewer_match = None;
+    let mut turned_off = false;
     let mut not_allowed = false;
     let mut unavailable = false;
 
@@ -547,6 +552,10 @@ async fn action_login(
                 continue;
             }
         };
+        if !state.db.sign_in_allowed(&auth_res.user_id)? {
+            turned_off = true;
+            continue;
+        }
         if !auth_res.is_admin {
             viewer_match.get_or_insert((srv, auth_res));
             continue;
@@ -591,7 +600,9 @@ async fn action_login(
 
     // Counts even when a server was unavailable, because the local administrator was checked.
     state.login_guard.record_failure(&client);
-    let message = if not_allowed {
+    let message = if turned_off {
+        ACCOUNT_REFUSED
+    } else if not_allowed {
         "The media server does not allow this account to sign in here. It may be disabled, or limited by device, time of day, remote access or number of sessions"
     } else if unavailable {
         "Octistat could not check this sign-in with the media server. Try again later, or ask an administrator to check the connection"
@@ -699,6 +710,7 @@ async fn finish_plex_login(
     // any of them wins, like administrators do on Jellyfin.
     let servers = state.db.list_servers()?;
     let mut viewer_match = None;
+    let mut turned_off = false;
     let mut unavailable = false;
     for srv in servers.iter().filter(|s| s.is_plex()) {
         let Ok((_, _, Some(machine_id))) = state.engine.probe_plex(&srv.url).await else {
@@ -706,7 +718,14 @@ async fn finish_plex_login(
             unavailable = true;
             continue;
         };
-        match account.owns(&machine_id) {
+        let owns = account.owns(&machine_id);
+        if let Some(owned) = owns
+            && !state.db.sign_in_allowed(&account.user_id(srv, owned))?
+        {
+            turned_off = true;
+            continue;
+        }
+        match owns {
             Some(true) => {
                 let id = account.user_id(srv, true);
                 let token = start_session(state, "plex", &srv.id, &id, &account.username, true)?;
@@ -720,6 +739,10 @@ async fn finish_plex_login(
         }
     }
     let Some(srv) = viewer_match else {
+        if turned_off {
+            state.login_guard.record_failure(client);
+            return Ok(login_error(ACCOUNT_REFUSED));
+        }
         if unavailable {
             return Ok(login_error(
                 "Octistat could not reach the Plex server to check this sign-in. Try again later",
@@ -1207,6 +1230,7 @@ async fn page_import(
         &servers,
         &imports,
         &patchbay,
+        &state.db.list_people()?,
         &webhooks,
         &api_tokens,
         allow_viewers,
@@ -1421,6 +1445,104 @@ async fn action_link_user(
             &format!("Could not combine the accounts: {e}"),
         )),
     }
+}
+
+#[derive(Deserialize)]
+struct SignInForm {
+    user_id: String,
+    allowed: u8,
+}
+
+async fn action_set_sign_in(
+    State(state): State<AppState>,
+    req_ext: axum::http::Extensions,
+    Form(form): Form<SignInForm>,
+) -> Result<Redirect, AppError> {
+    let allowed = form.allowed != 0;
+    let result = if !allowed && is_own_account(&state, &req_ext, &form.user_id)? {
+        Err(anyhow::anyhow!("You are signed in with this account"))
+    } else {
+        state.db.set_sign_in_allowed(&form.user_id, allowed)
+    };
+    Ok(redirect_with_flash(
+        "/import",
+        &match result {
+            Ok(()) if allowed => "This account can sign in now".to_owned(),
+            Ok(()) => "This account can no longer sign in. Its history is unchanged".to_owned(),
+            Err(e) => format!("Could not change sign-in: {e}"),
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct AddAccountForm {
+    person_id: String,
+    #[serde(default)]
+    account_id: String,
+    only: Option<String>,
+}
+
+async fn action_add_account(
+    State(state): State<AppState>,
+    req_ext: axum::http::Extensions,
+    Form(form): Form<AddAccountForm>,
+) -> Result<Redirect, AppError> {
+    let only = form.only.is_some();
+    let mut signs_self_out = false;
+    if only {
+        for person in state.db.list_people()? {
+            if person.user_id == form.person_id {
+                for account in &person.accounts {
+                    signs_self_out |= is_own_account(&state, &req_ext, &account.user_id)?;
+                }
+            }
+        }
+    }
+    let result = if signs_self_out {
+        Err(anyhow::anyhow!(
+            "You are signed in with an account this would turn off"
+        ))
+    } else {
+        state
+            .db
+            .add_account_to_person(&form.person_id, &form.account_id, only)
+    };
+    Ok(redirect_with_flash(
+        "/import",
+        &match result {
+            Ok(()) if only => {
+                "Linked the account. It is now the only one this person can sign in with".to_owned()
+            }
+            Ok(()) => "Linked the account. Both sign-ins open the same data".to_owned(),
+            Err(e) => format!("Could not link the account: {e}"),
+        },
+    ))
+}
+
+/// Whether the administrator making this request signed in with `user_id`.
+fn is_own_account(
+    state: &AppState,
+    ext: &axum::http::Extensions,
+    user_id: &str,
+) -> anyhow::Result<bool> {
+    let Some(me) = ext.get::<AuthPrincipal>() else {
+        return Ok(false);
+    };
+    if let Some(id) = &me.account_user_id {
+        return Ok(id == user_id);
+    }
+    // Sessions from before accounts were recorded
+    Ok(me.auth_provider != "local"
+        && state
+            .db
+            .list_people()?
+            .iter()
+            .flat_map(|p| &p.accounts)
+            .any(|a| {
+                a.user_id == user_id
+                    && a.username.eq_ignore_ascii_case(&me.username)
+                    && a.is_plex == (me.auth_provider == "plex")
+            }))
 }
 
 #[derive(Deserialize)]

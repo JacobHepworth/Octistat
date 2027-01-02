@@ -882,6 +882,13 @@ input[type=checkbox] { flex:none; width:16px; height:16px; accent-color:var(--ac
 .group-toggle::before {content:"\25B8";display:inline-block;width:18px}
 .group-toggle[aria-expanded=true]::before {content:"\25BE"}
 
+.person+.person,.panel-head+.person {border-top:1px solid var(--line)}
+.panel-head+.person {border-top:0}
+.account {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 16px;padding:12px 0;border-bottom:1px solid var(--line)}
+.account small {display:block;margin-top:2px}
+.account-link {display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px 16px;margin-top:16px}
+.account-link .field {flex:0 1 280px}
+
 /* User page */
 .all-genres {margin-top:12px}
 .ip-table {max-height:420px;overflow:auto}

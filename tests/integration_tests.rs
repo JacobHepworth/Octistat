@@ -3273,6 +3273,138 @@ async fn plex_owner_and_shared_users_sign_in_and_strangers_are_refused() {
 }
 
 #[tokio::test]
+async fn a_person_can_sign_in_with_jellyfin_plex_both_or_neither() {
+    let plex = FakePlex::new().await;
+    let jellyfin = serve_accounts("boss").await;
+    let (db, engine) = app_with(&[
+        (&plex.server, ServerKind::Plex),
+        (&jellyfin, ServerKind::Jellyfin),
+    ]);
+    let plex_id = db
+        .list_servers()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.is_plex())
+        .unwrap()
+        .id;
+    let plex_sam = format!("plex:{plex_id}:77");
+    for (id, title) in [(plex_sam.as_str(), "Plex Film"), ("sam-id", "Jelly Film")] {
+        let mut s = history_session(title, chrono::Utc::now() - chrono::Duration::hours(3));
+        s.user_id = id.into();
+        s.item_name = title.into();
+        s.series_name = None;
+        assert!(db.insert_playback_session(&s).unwrap());
+    }
+    let app = build_router(AppState::new(
+        db.clone(),
+        engine.with_plex_tv(&plex.tv),
+        true,
+    ));
+    let (_, boss) = sign_in(&app, "boss").await;
+    let (_, jelly_session) = sign_in(&app, "sam").await;
+    let plex_session = plex.sign_in(&app, "sam").await.1.remove(0);
+    let post = |cookie: &str, uri: &str, form: String| {
+        let request = Request::post(uri)
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let location = response.headers().get("location");
+            (
+                response.status(),
+                location.map_or(String::new(), |v| v.to_str().unwrap().to_owned()),
+            )
+        }
+    };
+    let allow = |id: &str, on: u8| format!("user_id={id}&allowed={on}");
+    let uri = "/api/v1/users/sign-in";
+
+    // Moving to Jellyfin keeps the history and closes the Plex session.
+    let link = format!("person_id={plex_sam}&account_id=sam-id&only=1");
+    let add = "/api/v1/users/add-account";
+    let (status, _) = post(&jelly_session, add, link.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, dest) = post(&boss, add, link.clone()).await;
+    assert!(dest.contains("Linked"), "{dest}");
+    assert_eq!(get_as(&app, &plex_session, "/history").await.1, "/login");
+    assert!(plex.sign_in(&app, "sam").await.0.contains("turned%20off"));
+    let (dest, moved) = sign_in(&app, "sam").await;
+    assert_eq!(dest, "/users/sam-id");
+    for cookie in [&jelly_session, &moved] {
+        let body = get_as(&app, cookie, "/history").await.2;
+        assert!(body.contains("Plex Film") && body.contains("Jelly Film"));
+    }
+    let (_, dest) = post(&boss, add, link).await;
+    assert!(dest.contains("Could%20not"), "{dest}");
+
+    // Both open the same data.
+    post(&boss, uri, allow(&plex_sam, 1)).await;
+    let both = plex.sign_in(&app, "sam").await.1.remove(0);
+    assert_eq!(get_as(&app, &both, "/").await.1, "/users/sam-id");
+    let body = get_as(&app, &both, "/history").await.2;
+    assert!(body.contains("Plex Film") && body.contains("Jelly Film"));
+
+    // Neither. A server sync doesn't turn them back on.
+    for id in [plex_sam.as_str(), "sam-id"] {
+        post(&boss, uri, allow(id, 0)).await;
+        let user = db.list_all_users().unwrap();
+        let user = user.iter().find(|u| u.user_id == id).unwrap();
+        db.upsert_user(user).unwrap();
+    }
+    assert!(sign_in(&app, "sam").await.0.contains("turned%20off"));
+    assert!(plex.sign_in(&app, "sam").await.0.contains("turned%20off"));
+    for cookie in [&both, &moved] {
+        assert_eq!(get_as(&app, cookie, "/history").await.1, "/login");
+    }
+    let plays = |id: &str| {
+        db.user_detail_analytics(id, TimeRange::All)
+            .unwrap()
+            .unwrap()
+            .summary
+            .play_count
+    };
+    assert_eq!(plays("sam-id"), 2);
+    let page = get_as(&app, &boss, "/settings").await.2;
+    assert!(page.contains("id=\"people\"") && page.contains("Plex sign-in off"));
+
+    // Unlinking splits the history again.
+    post(
+        &boss,
+        "/api/v1/users/unlink",
+        format!("source_user_id={plex_sam}"),
+    )
+    .await;
+    assert_eq!((plays("sam-id"), plays(&plex_sam)), (1, 1));
+
+    // Administrators can't shut themselves or everyone else out.
+    let (_, dest) = post(&boss, uri, allow("boss-id", 0)).await;
+    assert!(dest.contains("signed%20in%20with%20this"), "{dest}");
+    assert!(db.set_sign_in_allowed("boss-id", false).is_err());
+    assert_eq!(get_as(&app, &boss, "/settings").await.0, StatusCode::OK);
+    db.with_conn(|conn| {
+        conn.execute("UPDATE auth_sessions SET account_user_id = NULL", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let (_, dest) = post(&boss, uri, allow("boss-id", 0)).await;
+    assert!(dest.contains("signed%20in%20with%20this"), "{dest}");
+
+    // Another administrator can be turned off, which also ends sessions from older versions.
+    db.with_conn(|conn| {
+        conn.execute("UPDATE users SET is_admin = 1 WHERE user_id = 'sam-id'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    db.set_sign_in_allowed("sam-id", true).unwrap();
+    db.set_sign_in_allowed("boss-id", false).unwrap();
+    assert_eq!(get_as(&app, &boss, "/settings").await.1, "/login");
+    assert!(sign_in(&app, "boss").await.0.contains("turned%20off"));
+}
+
+#[tokio::test]
 async fn a_plex_visit_belongs_to_one_browser_and_works_once() {
     let plex = FakePlex::new().await;
     *plex.who.lock().unwrap() = "olga";

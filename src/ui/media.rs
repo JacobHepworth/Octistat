@@ -123,7 +123,7 @@ pub fn render_media_dossier_page(d: &MediaTitleDossier, zone: Tz) -> Markup {
                                     td class="mono" { (ep.play_count) }
                                     td style="min-width:120px;" {
                                         div class="hbar-track" {
-                                            div class="hbar-fill" style=(format!("width:{bar_w:.1}%; background:#74d6bd")) {}
+                                            div class="hbar-fill" style=(format!("width:{bar_w:.1}%; background:var(--tv)")) {}
                                         }
                                     }
                                     td class="mono" { (ep.unique_users) }

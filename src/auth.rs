@@ -491,15 +491,18 @@ pub async fn auth_gate_middleware(
             return next.run(req).await;
         }
 
-        // Scoped Viewer role: their own `/users/{their_id}` profile, plus the history pages and
-        // exports, whose handlers restrict every query to the principal's user ID.
+        // Scoped Viewer role: their own `/users/{their_id}` profile, plus the history pages,
+        // exports and posters, whose handlers restrict every query to the principal's user ID.
         let my_uid = principal.scoped_user_id.clone().unwrap_or_default();
         let my_profile_url = format!("/users/{}", url_enc(&my_uid));
 
         if req.method() == Method::GET {
             if matches!(
                 path.as_str(),
-                "/history" | "/api/v1/export/history.csv" | "/api/v1/export/history.json"
+                "/history"
+                    | "/api/v1/export/history.csv"
+                    | "/api/v1/export/history.json"
+                    | "/api/v1/poster"
             ) {
                 req.extensions_mut().insert(principal);
                 return next.run(req).await;
@@ -538,7 +541,7 @@ pub async fn auth_gate_middleware(
         return (
             StatusCode::FORBIDDEN,
             Html(format!(
-                "<h2>Administrator Privileges Required</h2><p>Signed in as viewer. <a href=\"{my_profile_url}\">Return to your personal timeline</a></p>"
+                "<h2>Administrator Privileges Required</h2><p>Signed in as viewer. <a href=\"{my_profile_url}\">Return to your data</a></p>"
             )),
         )
             .into_response();

@@ -1,4 +1,5 @@
 pub mod identity;
+mod ip_history;
 pub mod queries;
 
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::models::{
     DatabaseHealth, ImportReport, LibraryRecord, MIN_TRUSTED_RUNTIME_SECS, MediaItemRecord,
     MediaServer, MediaType, NewPlaybackSession, OVERLONG_MARGIN_SECS, ServerKind, TrackedUser,
-    WebhookConfig,
+    UserPageLayout, WebhookConfig,
 };
 
 #[derive(Clone)]
@@ -24,6 +25,7 @@ pub struct Database {
 }
 
 const SETTING_TIME_ZONE: &str = "time_zone";
+const SETTING_USER_PAGE_LAYOUT: &str = "user_page_layout";
 
 /// Finds a zone by its IANA name, such as `America/Denver`, in any case and with spaces allowed.
 pub fn parse_time_zone(raw: &str) -> Option<Tz> {
@@ -359,6 +361,7 @@ impl Database {
                 "ALTER TABLE auth_sessions ADD COLUMN scoped_user_id TEXT",
                 "ALTER TABLE auth_sessions ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'",
                 "ALTER TABLE media_servers ADD COLUMN last_error_at TEXT",
+                "ALTER TABLE user_identity_links ADD COLUMN via_user_id TEXT",
                 "ALTER TABLE media_servers ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0",
             ] {
                 let _ = conn.execute(alter, []);
@@ -927,6 +930,15 @@ impl Database {
                 "DELETE FROM user_identity_links WHERE source_user_id IN (SELECT user_id FROM users WHERE is_demo = 1) OR target_user_id IN (SELECT user_id FROM users WHERE is_demo = 1)",
                 [],
             )?;
+            // Real accounts combined into a demo account become independent again
+            tx.execute(
+                "UPDATE playback_sessions SET user_id = raw_user_id, username = raw_username WHERE user_id IN (SELECT user_id FROM users WHERE is_demo = 1)",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE users SET merged_into = NULL WHERE merged_into IN (SELECT user_id FROM users WHERE is_demo = 1)",
+                [],
+            )?;
             tx.execute("DELETE FROM users WHERE is_demo = 1", [])?;
             tx.commit()?;
             Ok(deleted)
@@ -1059,6 +1071,31 @@ impl Database {
                 Some("false" | "0" | "no") => false,
                 _ => default_val,
             })
+        })
+    }
+
+    /// The saved user page layout, or `None` for the default.
+    pub fn user_page_layout(&self) -> Result<Option<UserPageLayout>> {
+        let saved: Option<String> = self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = ?1",
+                    params![SETTING_USER_PAGE_LAYOUT],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        Ok(saved.and_then(|json| serde_json::from_str(&json).ok()))
+    }
+
+    pub fn set_user_page_layout(&self, layout: &UserPageLayout) -> Result<()> {
+        let json = serde_json::to_string(layout)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SETTING_USER_PAGE_LAYOUT, json],
+            )?;
+            Ok(())
         })
     }
 

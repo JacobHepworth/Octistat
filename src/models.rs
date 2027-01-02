@@ -276,6 +276,8 @@ pub struct UserIdentityLink {
     pub source_origin: String,
     pub target_user_id: String,
     pub target_username: String,
+    /// The account this one was linked to directly. Differs from the target when that account is itself linked.
+    pub parent_user_id: String,
     pub matched_by: String, // "manual", "auto_username"
     pub linked_sessions: i64,
     pub created_at: DateTime<Utc>,
@@ -718,7 +720,55 @@ pub struct OverviewAnalytics {
 pub struct UserGenreMix {
     pub user_id: String,
     pub username: String,
+    #[serde(default)]
+    pub play_count: i64,
     pub preferences: crate::preferences::Preferences,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpHistoryRow {
+    /// `None` groups plays recorded without an address.
+    pub ip_address: Option<String>,
+    pub is_lan: bool,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub play_count: i64,
+    pub total_watch_secs: i64,
+    pub devices: Vec<String>,
+    pub concurrent_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConcurrentStreams {
+    pub started_at: DateTime<Utc>,
+    pub ended_at: DateTime<Utc>,
+    pub peak: i64,
+    pub distinct_ips: i64,
+    pub streams: Vec<PlaybackSession>,
+}
+
+/// Arrangement of the user page, shared by every user and everyone who signs in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserPageLayout {
+    pub order: Vec<String>,
+    pub sections: Vec<String>,
+    pub pairs: Vec<String>,
+}
+
+impl UserPageLayout {
+    /// The page itself checks section names, so only the shape matters here.
+    pub fn is_valid(&self) -> bool {
+        !self.sections.is_empty()
+            && [&self.order, &self.sections, &self.pairs]
+                .iter()
+                .all(|ids| {
+                    ids.len() <= 50
+                        && ids.iter().all(|id| {
+                            (1..=40).contains(&id.len())
+                                && id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                        })
+                })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -754,6 +804,13 @@ pub struct UserDetailAnalytics {
     pub top_movies: Vec<TopTitleStat>,
     pub binge_chains: Vec<BingeChain>,
     pub recent_sessions: Vec<PlaybackSession>,
+    #[serde(default)]
+    pub ip_history: Vec<IpHistoryRow>,
+    /// The newest times several streams ran at once. `concurrent_total` counts all of them.
+    #[serde(default)]
+    pub concurrent_streams: Vec<ConcurrentStreams>,
+    #[serde(default)]
+    pub concurrent_total: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -37,6 +37,24 @@ pub fn render_octopus_icon(size: u32) -> Markup {
     html! { img src=(OCTOPUS_FAVICON_URI.as_str()) alt="" width=(size) height=(size); }
 }
 
+/// Theme names as stored in the browser and matched by `data-theme` in the stylesheet.
+/// The empty name is the default.
+const THEMES: [(&str, &str); 5] = [
+    ("", "Ink"),
+    ("abyss", "Abyss"),
+    ("kelp", "Kelp"),
+    ("anemone", "Anemone"),
+    ("shoreline", "Shoreline (light)"),
+];
+
+/// The stylesheet, after a script that applies the saved theme before the first paint.
+pub(crate) fn theme_head() -> Markup {
+    html! {
+        script { (PreEscaped("try{const t=localStorage.getItem('octistat.theme');if(t)document.documentElement.dataset.theme=t}catch{}")) }
+        style { (PreEscaped(DASHBOARD_CSS)) }
+    }
+}
+
 pub fn range_picker(range: TimeRange, path: &str) -> Markup {
     let sep = if path.contains('?') { "&" } else { "?" };
     html! { nav class="range-group" aria-label="Activity period" {
@@ -80,7 +98,7 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (shell.title) " — Octistat" }
                 link rel="icon" type="image/svg+xml" href=(OCTOPUS_FAVICON_URI.as_str());
-                style { (PreEscaped(DASHBOARD_CSS)) }
+                (theme_head())
             }
             body {
                 div class="app-grid" {
@@ -111,8 +129,14 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
                                 }
                             } @else {
                                 nav class="nav-list" {
-                                    a class="nav-item" href="/" aria-current=[(shell.active_tab==NavTab::Users).then_some("page")] { "My timeline" }
+                                    a class="nav-item" href="/" aria-current=[(shell.active_tab==NavTab::Users).then_some("page")] { "My data" }
                                     a class="nav-item" href="/history" aria-current=[(shell.active_tab==NavTab::History).then_some("page")] { "My history" }
+                                }
+                            }
+                            label class="theme-picker" hidden {
+                                "Theme"
+                                select id="theme" autocomplete="off" {
+                                    @for (value, label) in THEMES { option value=(value) { (label) } }
                                 }
                             }
                             form method="post" action="/logout" { button class="btn btn-ghost-sm" { "Sign out" } }
@@ -209,7 +233,7 @@ pub fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
-pub(crate) const DASHBOARD_CSS: &str = include_str!("dashboard.css");
+const DASHBOARD_CSS: &str = include_str!("dashboard.css");
 const PROGRESSIVE_JS: &str = include_str!("dashboard.js");
 pub fn preferences(data: &crate::preferences::Preferences) -> Markup {
     let coverage = 100. * data.tagged_secs as f64 / data.total_secs.max(1) as f64;
@@ -245,7 +269,7 @@ pub fn preferences(data: &crate::preferences::Preferences) -> Markup {
     }
 }
 
-fn share(row: &crate::preferences::Share) -> Markup {
+pub(crate) fn share(row: &crate::preferences::Share) -> Markup {
     html! {div class="share" {
         div class="line" {
             span {(row.label)}

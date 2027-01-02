@@ -65,7 +65,7 @@ impl TelemetryEngine {
     /// The poster for a watched movie or series, or `None` when no server has one.
     pub async fn poster(&self, media_type: MediaType, title: &str) -> Result<Option<Poster>> {
         let is_series = media_type == MediaType::Episode;
-        let Some(item_ids) = self.db.watched_item_ids(media_type, title)? else {
+        let Some(item_ids) = self.db.watched_item_ids(media_type, title, None)? else {
             return Ok(None);
         };
         let key = (is_series, title.to_lowercase());

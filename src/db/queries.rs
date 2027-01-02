@@ -6,13 +6,14 @@ use chrono_tz::Tz;
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::identity::map_tracked_user;
+use crate::db::ip_history::{concurrent_streams, ip_history};
 use crate::db::{Database, parse_dt_opt};
 use crate::models::{
     BingeChain, BreakdownBucket, ConcurrencyPoint, DailyMediaStack, EndpointAuditRow,
     EpisodeRetentionRow, LibraryAnalyticsRow, LibraryRecord, MediaTitleDossier, MediaType,
     NetworkAndTranscodeAnalytics, OverviewAnalytics, PlayMethod, PlaybackSession, TimeRange,
     TimelineSegment, TopTitleStat, TranscodeCulpritRow, UserDetailAnalytics, UserDirectoryRow,
-    UserSwimlaneDay,
+    UserGenreMix, UserSwimlaneDay,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -205,19 +206,7 @@ impl Database {
         top_users.truncate(10);
 
         let preferences = self.preferences(&sessions)?;
-        let mut user_genres = Vec::new();
-        for user in top_users.iter().filter(|user| user.play_count > 0).take(8) {
-            let user_sessions: Vec<PlaybackSession> = sessions
-                .iter()
-                .filter(|session| session.user_id == user.user_id)
-                .cloned()
-                .collect();
-            user_genres.push(crate::models::UserGenreMix {
-                user_id: user.user_id.clone(),
-                username: user.username.clone(),
-                preferences: self.preferences(&user_sessions)?,
-            });
-        }
+        let user_genres = self.genre_mixes(&top_users, &sessions, 8)?;
         let mut recent_sessions = sessions;
         recent_sessions.truncate(20);
 
@@ -260,6 +249,43 @@ impl Database {
             popular_movies,
             popular_series,
         })
+    }
+
+    /// Genre mix of every viewer with plays in the period, most watch time first.
+    pub fn user_genre_mixes(&self, range: TimeRange) -> Result<Vec<UserGenreMix>> {
+        let (start_epoch, _) = compute_window_epochs(self.anchor_now()?, range);
+        let sessions = self.load_sessions_since(start_epoch, None)?;
+        self.genre_mixes(&self.user_directory(range)?, &sessions, usize::MAX)
+    }
+
+    /// `users` comes from `user_directory`, which ranks by watch time.
+    fn genre_mixes(
+        &self,
+        users: &[UserDirectoryRow],
+        sessions: &[PlaybackSession],
+        limit: usize,
+    ) -> Result<Vec<UserGenreMix>> {
+        let mut by_user: HashMap<&str, Vec<PlaybackSession>> = HashMap::new();
+        for s in sessions {
+            by_user.entry(&s.user_id).or_default().push(s.clone());
+        }
+        users
+            .iter()
+            .filter(|user| user.play_count > 0)
+            .take(limit)
+            .map(|user| {
+                Ok(UserGenreMix {
+                    user_id: user.user_id.clone(),
+                    username: user.username.clone(),
+                    play_count: user.play_count,
+                    preferences: self.preferences(
+                        by_user
+                            .get(user.user_id.as_str())
+                            .map_or(&[][..], Vec::as_slice),
+                    )?,
+                })
+            })
+            .collect()
     }
 
     pub fn user_directory(&self, range: TimeRange) -> Result<Vec<UserDirectoryRow>> {
@@ -495,6 +521,10 @@ impl Database {
         let binge_chains = detect_binge_chains(&sessions, anchor.timezone());
 
         let preferences = self.preferences(&sessions)?;
+        let mut concurrent = concurrent_streams(&sessions);
+        let ip_history = ip_history(&sessions, &concurrent);
+        let concurrent_total = concurrent.len() as i64;
+        concurrent.truncate(50);
         let mut recent_sessions = sessions;
         recent_sessions.truncate(60);
 
@@ -528,6 +558,9 @@ impl Database {
             top_movies,
             binge_chains,
             recent_sessions,
+            ip_history,
+            concurrent_streams: concurrent,
+            concurrent_total,
         }))
     }
 
@@ -1064,10 +1097,12 @@ impl Database {
     }
 
     /// Recent item IDs recorded for a movie or series title, or `None` if nobody watched it.
+    /// With `user_id`, only that viewer's plays count.
     pub(crate) fn watched_item_ids(
         &self,
         media_type: MediaType,
         title: &str,
+        user_id: Option<&str>,
     ) -> Result<Option<Vec<String>>> {
         let title_column = if media_type == MediaType::Episode {
             "COALESCE(NULLIF(TRIM(series_name), ''), item_name)"
@@ -1078,10 +1113,11 @@ impl Database {
             let mut stmt = conn.prepare(&format!(
                 "SELECT item_id FROM playback_sessions
                  WHERE media_type = ?1 AND is_demo = 0 AND TRIM({title_column}) = TRIM(?2) COLLATE NOCASE
+                 AND (?3 IS NULL OR user_id = ?3)
                  GROUP BY item_id ORDER BY MAX(started_epoch) DESC LIMIT 20"
             ))?;
             let ids = stmt
-                .query_map(params![media_type.as_str(), title], |r| r.get(0))?
+                .query_map(params![media_type.as_str(), title, user_id], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             Ok((!ids.is_empty()).then_some(ids))
         })

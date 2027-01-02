@@ -396,7 +396,7 @@ pub fn render_import_and_settings_page(
                     form id="import-upload-form" method="post" action="/api/v1/import/upload" enctype="multipart/form-data" style="display:flex; flex-direction:column; gap:12px;" {
                         label for="backup-file-input" id="import-dropzone" class="dropzone" style="cursor:pointer;" {
 
-                            div style="font-weight:700; font-size:14px; color:#f8fafc;" {
+                            div style="font-weight:700; font-size:14px; color:var(--ink);" {
                                 "Choose files or drop backups here"
                             }
                             div style="font-size:12px; color:var(--text-muted); max-width:560px;" {

@@ -29,7 +29,8 @@ use crate::db::{Database, parse_time_zone};
 use crate::demo::seed_demo_data;
 use crate::importer::{ImportOptions, MAX_IMPORT_BYTES, import_bytes};
 use crate::models::{
-    BatchIdentityChanges, MediaServer, MediaType, ServerKind, TimeRange, WebhookConfig,
+    BatchIdentityChanges, MediaServer, MediaType, ServerKind, TimeRange, UserPageLayout,
+    WebhookConfig,
 };
 use crate::security::{
     CookieSecureMode, LoginGuard, PLEX_VISIT_LIFETIME, PlexVisits, apply_security_headers,
@@ -44,7 +45,7 @@ use crate::ui::{
     layout::{NavTab, PageShell, render_shell, zone_label},
     libraries::render_libraries_page,
     media::render_media_dossier_page,
-    overview::{render_overview, url_enc},
+    overview::{render_genres_page, render_overview, url_enc},
     telemetry::render_telemetry_observatory,
     users::{render_user_detail, render_users_directory},
 };
@@ -108,6 +109,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(page_overview))
         .route("/users", get(page_users))
         .route("/users/{id}", get(page_user_detail))
+        .route("/genres", get(page_genres))
         .route("/libraries", get(page_libraries))
         .route("/media", get(page_media_dossier))
         .route("/telemetry", get(page_telemetry))
@@ -125,6 +127,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/users/patchbay", get(api_users_patchbay))
         .route("/api/v1/users/{id}", get(api_user_detail))
         .route("/api/v1/users/link", post(action_link_user))
+        .route("/api/v1/users/layout", post(action_save_user_layout))
         .route("/api/v1/users/unlink", post(action_unlink_user))
         .route("/api/v1/users/batch-links", post(action_batch_links))
         .route("/api/v1/users/promote", post(action_promote_user))
@@ -896,6 +899,50 @@ async fn page_users(
     Ok(Html(markup.into_string()))
 }
 
+async fn page_genres(
+    State(state): State<AppState>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Html<String>, AppError> {
+    let range = TimeRange::from_param(q.range.as_deref());
+    let mixes = state.db.user_genre_mixes(range)?;
+    let health = state.db.health()?;
+    let servers = state.db.list_servers()?;
+    let markup = render_shell(
+        &PageShell {
+            title: "Genre mix by viewer",
+            active_tab: NavTab::Users,
+            range,
+            range_base_path: "/genres",
+            show_range_picker: true,
+            health: &health,
+            servers: Some(&servers),
+            recorder_alive: state.engine.recorder_loop_alive(),
+            flash: q.flash.as_deref(),
+        },
+        render_genres_page(&mixes, range),
+    );
+    Ok(Html(markup.into_string()))
+}
+
+#[derive(Deserialize)]
+struct UserLayoutForm {
+    layout: String,
+}
+
+async fn action_save_user_layout(
+    State(state): State<AppState>,
+    Form(form): Form<UserLayoutForm>,
+) -> Result<StatusCode, AppError> {
+    let Some(layout) = serde_json::from_str::<UserPageLayout>(&form.layout)
+        .ok()
+        .filter(UserPageLayout::is_valid)
+    else {
+        return Ok(StatusCode::BAD_REQUEST);
+    };
+    state.db.set_user_page_layout(&layout)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn page_user_detail(
     State(state): State<AppState>,
     Path(user_id): Path<String>,
@@ -918,9 +965,14 @@ async fn page_user_detail(
     let health = state.db.health()?;
     let servers = state.db.list_servers()?;
 
-    let page_title = format!("{} · Timeline", detail.user.display_name());
+    let page_title = format!("{}’s Data", detail.user.display_name());
     let base_path = format!("/users/{}?days={depth}", url_enc(&detail.user.user_id));
-    let body = render_user_detail(&detail, is_admin_view, state.db.time_zone());
+    let body = render_user_detail(
+        &detail,
+        is_admin_view,
+        state.db.user_page_layout()?.as_ref(),
+        state.db.time_zone(),
+    );
     let markup = render_shell(
         &PageShell {
             title: &page_title,
@@ -1251,12 +1303,22 @@ struct PosterQuery {
 async fn api_poster(
     State(state): State<AppState>,
     Query(q): Query<PosterQuery>,
+    req_ext: axum::http::Extensions,
 ) -> Result<Response, AppError> {
     let media_type = match q.kind.as_str() {
         "movie" => MediaType::Movie,
         "series" => MediaType::Episode,
         _ => return Ok(StatusCode::BAD_REQUEST.into_response()),
     };
+    // Viewers can't use posters to find out what other people watched.
+    if let Some(uid) = viewer_scope(&req_ext)
+        && state
+            .db
+            .watched_item_ids(media_type, &q.title, Some(&uid))?
+            .is_none()
+    {
+        return Ok((StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response());
+    }
     Ok(match state.engine.poster(media_type, &q.title).await? {
         Some(poster) => (
             [
@@ -1332,9 +1394,12 @@ async fn action_link_user(
     {
         Ok(cnt) => Ok(redirect_with_flash(
             &dest,
-            &format!("Matched user identity and unified {cnt} playback sessions"),
+            &format!("Combined the accounts and moved {cnt} playback sessions"),
         )),
-        Err(e) => Ok(redirect_with_flash(&dest, &format!("Match error: {e}"))),
+        Err(e) => Ok(redirect_with_flash(
+            &dest,
+            &format!("Could not combine the accounts: {e}"),
+        )),
     }
 }
 
@@ -1352,7 +1417,7 @@ async fn action_unlink_user(
     let restored = state.db.unlink_user_identity(&form.source_user_id)?;
     Ok(redirect_with_flash(
         &dest,
-        &format!("Unlinked identity and restored {restored} sessions to original profile"),
+        &format!("Separated the accounts and restored {restored} playback sessions"),
     ))
 }
 

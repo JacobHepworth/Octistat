@@ -1,16 +1,19 @@
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use maud::{Markup, html};
+use maud::{Markup, PreEscaped, html};
 
 use crate::charts::{
-    ChartScope, fmt_duration_short, fmt_hours_decimal, genre_breakdown, render_calendar_heatmap,
-    render_donut_chart, render_horizontal_bars, render_polar_clock_24h, render_sparkline,
+    ChartScope, fmt_duration_short, fmt_hours_decimal, render_calendar_heatmap, render_donut_chart,
+    render_horizontal_bars, render_polar_clock_24h, render_sparkline,
     render_stacked_media_timeline, render_user_swimlane_timeline, render_weekday_hour_heatmap,
 };
 use crate::models::{
-    IdentityPatchbayData, MediaType, TimeRange, UserDetailAnalytics, UserDirectoryRow,
+    ConcurrentStreams, IdentityPatchbayData, MediaType, PlaybackSession, TimeRange,
+    UserDetailAnalytics, UserDirectoryRow, UserPageLayout,
 };
-use crate::ui::layout::fmt_int;
-use crate::ui::overview::{media_type_pill, play_method_pill, url_enc};
+use crate::preferences::Preferences;
+use crate::ui::layout::{fmt_int, share};
+use crate::ui::overview::{genre_donut, layout_dialog, play_method_pill, poster, url_enc};
 
 /// Transcode share of recorded plays, or a dash when only estimated plays exist.
 pub(crate) fn transcode_pill(pct: Option<f64>) -> Markup {
@@ -41,7 +44,7 @@ pub fn render_users_directory(users: &[UserDirectoryRow], range: TimeRange, zone
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { "Directory (" (users.len()) ")" }
-                    div class="panel-sub" { "Select a viewer to see their timeline and preferences." }
+                    div class="panel-sub" { "Select a viewer to see their data and preferences." }
                 }
                 input type="text" placeholder="Filter users, devices, titles..." data-quick-filter="users-table" style="width:230px;";
             }
@@ -113,9 +116,9 @@ fn render_directory_row(u: &UserDirectoryRow, range: TimeRange) -> Markup {
             td class="mono" { (format!("{:.0}%", u.avg_completion_pct)) }
             td {
                 div class="split-mini" title=(format!("TV: {} · Movies: {} · Audio: {}", fmt_duration_short(u.episode_secs), fmt_duration_short(u.movie_secs), fmt_duration_short(u.audio_secs))) {
-                    div style=(format!("width:{:.1}%; background:{}", (u.episode_secs as f64 / tot) * 100.0, MediaType::Episode.color())) {}
-                    div style=(format!("width:{:.1}%; background:{}", (u.movie_secs as f64 / tot) * 100.0, MediaType::Movie.color())) {}
-                    div style=(format!("width:{:.1}%; background:{}", (u.audio_secs as f64 / tot) * 100.0, MediaType::Audio.color())) {}
+                    div style=(format!("width:{:.1}%; background:{}", (u.episode_secs as f64 / tot) * 100.0, crate::charts::themed(MediaType::Episode.color()))) {}
+                    div style=(format!("width:{:.1}%; background:{}", (u.movie_secs as f64 / tot) * 100.0, crate::charts::themed(MediaType::Movie.color()))) {}
+                    div style=(format!("width:{:.1}%; background:{}", (u.audio_secs as f64 / tot) * 100.0, crate::charts::themed(MediaType::Audio.color()))) {}
                 }
             }
             td class="mono" {
@@ -123,7 +126,7 @@ fn render_directory_row(u: &UserDirectoryRow, range: TimeRange) -> Markup {
             }
             td class="mono" { (format!("{:02}:00", u.peak_hour)) }
             td style="color:var(--text-muted);" { (u.top_client) " · " (u.top_device) }
-            td { (render_sparkline(&u.sparkline_14d, "#74d6bd", 94, 24)) }
+            td { (render_sparkline(&u.sparkline_14d, 94, 24)) }
 
         }
     }
@@ -149,6 +152,13 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
         .collect();
     let target_col = patchbay.columns.iter().find(|c| c.is_target_column);
 
+    // Cards nest under the account they were linked to directly, when it is on the board
+    let current_ids: std::collections::HashSet<&str> = target_col
+        .iter()
+        .flat_map(|c| &c.nodes)
+        .map(|n| n.user_id.as_str())
+        .collect();
+
     let initial_links_json = serde_json::to_string(
         &patchbay
             .active_links
@@ -156,7 +166,11 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
             .map(|l| {
                 serde_json::json!({
                     "source": l.source_user_id,
-                    "target": l.target_user_id,
+                    "target": if current_ids.contains(l.parent_user_id.as_str()) {
+                        &l.parent_user_id
+                    } else {
+                        &l.target_user_id
+                    },
                 })
             })
             .collect::<Vec<_>>(),
@@ -201,10 +215,10 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
             div class="panel-head" style="flex-wrap:wrap; gap:12px;" {
                 div {
                     h2 class="panel-title" {
-                        "Match imported accounts"
+                        "Match and combine accounts"
                     }
                     div class="panel-sub" {
-                        "Drag an account or select it and then select a current user. Review changes before saving."
+                        "Drag an account onto a current user, or select one and then the other. Current users can be nested too, such as one person's Jellyfin and Plex accounts. The outer account keeps its name. Review changes before saving."
                     }
                 }
 
@@ -218,7 +232,7 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
                     }
 
                     @if has_suggestions {
-                        button type="button" id="dnd-auto-suggest-btn" class="btn btn-sm" style="border-color:rgba(34,211,238,0.4); color:var(--cyan);" {
+                        button type="button" id="dnd-auto-suggest-btn" class="btn btn-sm" style="border-color:var(--cyan); color:var(--cyan);" {
                             "Apply suggestions"
                         }
                     }
@@ -324,7 +338,7 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
                                 div class="patch-col-head" {
                                     div style="display:flex; justify-content:space-between; align-items:center; gap:8px;" {
                                         span class="patch-col-title" { (tc.title) "" }
-                                        span class="pill pill-cyan" { (tc.nodes.len()) " CURRENT USERS" }
+                                        span class="pill pill-cyan" { (tc.nodes.iter().filter(|n| n.merged_into.is_none()).count()) " CURRENT USERS" }
                                     }
                                     div class="patch-col-sub mono" { (tc.subtitle) }
                                 }
@@ -336,24 +350,31 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
                                 } @else {
                                     div class="dnd-targets-grid" {
                                         @for tgt in &tc.nodes {
-                                            div class="dnd-target-bucket"
+                                            @let (plays, secs) = if tgt.merged_into.is_some() {
+                                                (tgt.raw_session_count, tgt.raw_watch_secs)
+                                            } else {
+                                                (tgt.unified_session_count, tgt.unified_watch_secs)
+                                            };
+                                            div class="dnd-target-bucket" draggable="true"
                                                 data-target-id=(tgt.user_id)
                                                 data-target-name=(tgt.display_name) {
                                                 div class="dnd-bucket-head" {
                                                     div style="display:flex; align-items:center; gap:7px; min-width:0;" {
-                                                        span class="dot-emerald" {}
-                                                        a class="row-link" href=(format!("/users/{}", url_enc(&tgt.user_id))) style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" {
+                                                        span class="dnd-grip" title="Drag onto another user to combine them" { "⠿" }
+                                                        a class="row-link" draggable="false" href=(format!("/users/{}", url_enc(&tgt.user_id))) style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" {
                                                             (tgt.display_name)
                                                         }
+                                                        span class="dnd-card-origin mono" { (tgt.origin_badge) }
                                                     }
                                                     span class="mono" style="font-size:12px; color:var(--text-dim); flex-shrink:0;" {
-                                                        (tgt.unified_session_count) "p · " (fmt_duration_short(tgt.unified_watch_secs))
+                                                        (plays) "p · " (fmt_duration_short(secs))
                                                     }
+                                                    button type="button" class="dnd-undock-btn" title="Separate from this user" aria-label=(format!("Separate {}", tgt.display_name)) { "×" }
                                                 }
 
                                                 div class="dnd-bucket-tray" data-tray-for=(tgt.user_id) {
                                                     div class="dnd-empty-slot mono" {
-                                                        "+ Drop past account cards here"
+                                                        "+ Drop accounts here"
                                                     }
                                                 }
                                             }
@@ -369,8 +390,13 @@ pub fn render_identity_patchbay(patchbay: &IdentityPatchbayData, redirect_to: &s
     }
 }
 
-/// Deep Per-User Analytics & Multi-Timeline Command Page (`/users/{id}`)
-pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zone: Tz) -> Markup {
+/// A viewer's data page (`/users/{id}`)
+pub fn render_user_detail(
+    detail: &UserDetailAnalytics,
+    is_admin_view: bool,
+    layout: Option<&UserPageLayout>,
+    zone: Tz,
+) -> Markup {
     let u = &detail.summary;
 
     html! {
@@ -404,16 +430,23 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
                         }
                     }
                 }
+                @if is_admin_view {
+                    button type="button" id="customize" class="btn" aria-haspopup="dialog" hidden { "Customize" }
+                }
             }
         }
+        @if is_admin_view { (layout_dialog(true)) }
+        p id="settings-status" role="status" hidden {}
 
+        div id="home-panels" data-save-url="/api/v1/users/layout" data-compact="stats timeline sessions"
+            data-layout=(serde_json::to_string(&layout).unwrap_or_else(|_| "null".into())) {
         // 6 User KPI Cards
-        section class="kpi-grid" {
+        section data-widget="stats" data-name="Key numbers" class="kpi-grid" {
             div class="kpi-card" {
                 div class="kpi-top" { span class="kpi-label" { "User Watch Time" } }
                 div class="kpi-mid" {
                     div class="kpi-val mono" { (fmt_hours_decimal(u.total_watch_secs)) }
-                    (render_sparkline(&u.sparkline_14d, "#74d6bd", 84, 26))
+                    (render_sparkline(&u.sparkline_14d, 84, 26))
                 }
                 div class="kpi-foot mono" {
                     span { (fmt_duration_short(u.total_watch_secs)) }
@@ -448,18 +481,18 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
             }
         }
 
-        // CROWN JEWEL: 24-Hour (00:00 -> 24:00) Multi-Day Swimlane / Gantt Playback Timeline!
-        section class="panel" {
+        // 24-Hour (00:00 -> 24:00) Multi-Day Swimlane / Gantt Playback Timeline!
+        section data-widget="timeline" class="panel" {
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { "Playback timeline" }
                     div class="panel-sub" { "Exact chronological start→end playback blocks across the 24-hour clock (" (crate::ui::layout::zone_label(zone)) "). Red border = Transcode · Amber border = Direct Stream" }
                 }
                 div class="chart-legend-inline mono" {
-                    span { span class="swatch-dot" style=(format!("background:{}", MediaType::Episode.color())) {} "Episode" }
-                    span { span class="swatch-dot" style=(format!("background:{}", MediaType::Movie.color())) {} "Movie" }
-                    span { span class="swatch-dot" style=(format!("background:{}", MediaType::Audio.color())) {} "Audio" }
-                    span style="color:#fc9999;" { "□ Transcode" }
+                    span { span class="swatch-dot" style=(format!("background:{}", crate::charts::themed(MediaType::Episode.color()))) {} "Episode" }
+                    span { span class="swatch-dot" style=(format!("background:{}", crate::charts::themed(MediaType::Movie.color()))) {} "Movie" }
+                    span { span class="swatch-dot" style=(format!("background:{}", crate::charts::themed(MediaType::Audio.color()))) {} "Audio" }
+                    span style="color:var(--rose);" { "□ Transcode" }
                     div class="range-group" style="margin-left:6px;" {
                         @for depth in [18usize, 35, 60] {
                             a class=(if detail.swimlane_days.len() == depth { "range-btn active" } else { "range-btn" })
@@ -475,26 +508,11 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
             }
         }
 
-        (crate::ui::layout::preferences(&detail.preferences))
-        section class="panel" {
-            div class="panel-head" {
-                h2 class="panel-title" { "Genre mix" }
-                span class="panel-sub" { "Watch time share by genre for this viewer." }
-            }
-            div class="panel-body" {
-                @if detail.preferences.genres.is_empty() {
-                    p class="sub" { "No genre tags for this viewer in this period." }
-                } @else {
-                    (render_donut_chart(
-                        &genre_breakdown(&detail.preferences.genres, 8),
-                        &format!("{:.0}%", 100.0 * detail.preferences.tagged_secs as f64 / detail.preferences.total_secs.max(1) as f64),
-                        "TAGGED"
-                    ))
-                }
-            }
-        }
+        (session_strip(detail, zone))
+        (preferences_panel(&detail.preferences))
+        (ip_history(detail, zone))
         // User's Daily Stacked Media Volume + Stream Decisions Donut
-        section class="grid-main-side" {
+        section data-widget="activity" data-name="Activity and stream decisions" class="grid-main-side" {
             div class="panel" {
                 div class="panel-head" {
                     h2 class="panel-title" { (if detail.activity_by_month {"Monthly activity"} else {"Daily activity"}) }
@@ -537,7 +555,7 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
         }
 
         // User's Personal 365-Day Calendar Heatmap
-        section class="panel" {
+        section data-widget="calendar" class="panel" {
             div class="panel-head" {
                 h2 class="panel-title" { "Personal 365-Day Viewing Calendar" }
                 span class="panel-sub mono" {
@@ -556,7 +574,7 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
         }
 
         // User's 24h Radial Circadian Clock + 7x24 Weekday Habit Matrix
-        section class="panel" {
+        section data-widget="patterns" class="panel" {
             div class="panel-head" {
                 h2 class="panel-title" { "Viewing patterns" }
                 span class="panel-sub mono" { "WHEN " (detail.user.display_name().to_uppercase()) " WATCHES MEDIA" }
@@ -574,18 +592,18 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
         }
 
         // Binge Chains Detected (when >= 3 episodes of a series watched in a single day)
-        @if !detail.binge_chains.is_empty() {
-            section class="panel" {
+            section data-widget="marathons" data-name="Marathons" class="panel" {
                 div class="panel-head" {
                     h2 class="panel-title" { "Marathons · 3+ episodes in a day" }
 
                 }
                 div class="panel-body" {
+                    @if detail.binge_chains.is_empty() { p class="sub" { "No marathons in this period." } }
                     div class="binge-grid" {
                         @for b in &detail.binge_chains {
                             div class="binge-card" {
                                 div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;" {
-                                    strong style="color:#f8fafc;" { (b.series_name) }
+                                    strong style="color:var(--ink);" { (b.series_name) }
                                     span class="pill pill-violet" { (b.episode_count) " EPS" }
                                 }
                                 div class="mono" style="font-size:12px; color:var(--cyan); margin-bottom:3px;" {
@@ -599,10 +617,9 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
                     }
                 }
             }
-        }
 
         // User's Clients, Devices, Codecs, Completion Funnel & LAN/WAN Network Split
-        section class="grid-3" {
+        section data-widget="devices" data-name="Clients, devices and codecs" class="grid-3" {
             div class="panel" {
                 div class="panel-head" { h2 class="panel-title" { "Clients & Apps" } }
                 div class="panel-body" { (render_horizontal_bars(&detail.clients)) }
@@ -617,7 +634,7 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
             }
         }
 
-        section class="grid-2" {
+        section data-widget="network" data-name="Completion and network" class="grid-2" {
             div class="panel" {
                 div class="panel-head" {
                     h2 class="panel-title" { "Session Completion Funnel" }
@@ -628,24 +645,14 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
             div class="panel" {
                 div class="panel-head" {
                     h2 class="panel-title" { "LAN vs Remote WAN Endpoints" }
-                    span class="panel-sub mono" { (detail.endpoints.len()) " DISTINCT IPS" }
                 }
                 div class="panel-body" style="display:flex; flex-direction:column; gap:10px;" {
                     (render_horizontal_bars(&detail.network_split))
-                    @if !detail.endpoints.is_empty() {
-                        div class="mono" style="font-size:12px; color:var(--text-dim); display:flex; flex-wrap:wrap; gap:6px; padding-top:6px; border-top:1px solid var(--border);" {
-                            @for ep in detail.endpoints.iter().take(5) {
-                                span class=(if ep.is_lan { "pill pill-emerald" } else { "pill pill-cyan" }) {
-                                    (ep.ip_address) " · " (ep.play_count) "p"
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
 
-        section class="grid-2" {
+        section data-widget="titles" data-name="Top series and movies" class="grid-2" {
             div class="panel" {
                 div class="panel-head" { h2 class="panel-title" { "Top Binged Series" } }
                 div class="panel-body-tight table-scroll" {
@@ -691,83 +698,250 @@ pub fn render_user_detail(detail: &UserDetailAnalytics, is_admin_view: bool, zon
                 }
             }
         }
+        }
+        script { (PreEscaped(include_str!("overview.js"))) }
+    }
+}
 
-        // Chronological Vertical Session Event Feed
-        section class="panel" {
+/// Viewing preferences and the genre pie in one panel.
+fn preferences_panel(data: &Preferences) -> Markup {
+    let coverage = 100.0 * data.tagged_secs as f64 / data.total_secs.max(1) as f64;
+    html! {
+        section data-widget="preferences" data-name="Preferences and genre mix" class="panel" {
             div class="panel-head" {
+                h2 class="panel-title" { "Viewing preferences" }
+                span class="panel-sub" { (format!("{coverage:.1}% of watch time has genre tags")) }
+            }
+            div class="panel-body grid-2" {
                 div {
-                    h2 class="panel-title" { "Session history" }
-                    div class="panel-sub" { "Granular playback telemetry including codec decisions, bitrate, pause counters, and origin source" }
+                    h3 { "Genre mix" }
+                    @if data.genres.is_empty() {
+                        p class="sub" { "No genre tags for this viewer in this period." }
+                    } @else {
+                        (genre_donut(data, 8))
+                        @if data.genres.len() > 8 {
+                            details class="all-genres" {
+                                summary { "All " (data.genres.len()) " genres" }
+                                @for row in &data.genres { (share(row)) }
+                            }
+                        }
+                    }
                 }
-                a class="btn btn-sm" href=(format!("/history?user_id={}", url_enc(&detail.user.user_id))) {
-                    "Full Filterable Ledger →"
+                div {
+                    h3 { "Media categories" }
+                    @if data.categories.is_empty() { p class="sub" { "No playback in this period." } }
+                    @for row in &data.categories { (share(row)) }
                 }
             }
-            div class="panel-body" {
-                div class="v-timeline" {
-                    @for s in &detail.recent_sessions {
-                        div class="v-event" {
-                            div style="display:flex; flex-direction:column; gap:3px; min-width:240px; flex:1;" {
-                                div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;" {
-                                    span class="mono" style="color:var(--cyan); font-size:12px; font-weight:600;" {
-                                        (s.started_at.with_timezone(&zone).format("%Y-%m-%d %H:%M"))
-                                        " → "
-                                        (s.ended_at.with_timezone(&zone).format("%H:%M"))
-                                    }
-                                    span class=(media_type_pill(s.media_type)) { (s.media_type.as_str()) }
-                                    span class="pill pill-slate" { (s.source_badge()) }
-                                    @if s.raw_username != s.username {
-                                        span class="mono" style="font-size:12px; color:var(--text-dim);" {
-                                            "(via " (s.raw_username) ")"
-                                        }
-                                    }
-                                }
-                                div style="font-weight:650; font-size:13.5px; color:#f8fafc;" {
-                                    @if let Some(ref show) = s.series_name {
-                                        (show)
-                                        @if let (Some(sn), Some(en)) = (s.season_number, s.episode_number) {
-                                            (format!(" · S{sn:02}E{en:02}"))
-                                        }
-                                        " — " (s.item_name)
-                                    } @else {
-                                        (s.item_name)
-                                    }
-                                }
-                                div class="mono" style="font-size:12px; color:var(--text-muted);" {
-                                    (s.client_name) " on " (s.device_name)
-                                    @if let Some(ref ip) = s.ip_address {
-                                        " · " (ip)
-                                    }
-                                }
-                            }
+        }
+    }
+}
 
-                            div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;" {
-                                span class=(play_method_pill(s.play_method)) { (s.play_method.label()) }
-                                @if let Some(ref res) = s.resolution {
-                                    span class="pill pill-slate" { (res) }
-                                }
-                                @if let Some(ref vc) = s.video_codec {
-                                    span class="pill pill-slate" {
-                                        (vc.to_uppercase())
-                                        @if let Some(ref tvc) = s.target_video_codec {
-                                            "→" (tvc.to_uppercase())
-                                        }
+fn clock_range(start: DateTime<Utc>, end: DateTime<Utc>, zone: Tz) -> String {
+    let (start, end) = (start.with_timezone(&zone), end.with_timezone(&zone));
+    if start.date_naive() == end.date_naive() {
+        format!(
+            "{} – {}",
+            start.format("%b %-d, %Y · %H:%M"),
+            end.format("%H:%M")
+        )
+    } else {
+        format!(
+            "{} – {}",
+            start.format("%b %-d, %Y · %H:%M"),
+            end.format("%b %-d, %H:%M")
+        )
+    }
+}
+
+/// `Show · S01E02 · Episode`, or the title alone.
+fn full_title(s: &PlaybackSession) -> String {
+    match (&s.series_name, episode_code(s)) {
+        (Some(show), Some(code)) => format!("{show} · {code} · {}", s.item_name),
+        (Some(show), None) => format!("{show} · {}", s.item_name),
+        _ => s.item_name.clone(),
+    }
+}
+
+fn episode_code(s: &PlaybackSession) -> Option<String> {
+    Some(format!("S{:02}E{:02}", s.season_number?, s.episode_number?))
+}
+
+fn network_pill(is_lan: bool) -> Markup {
+    html! {
+        span class=(if is_lan { "pill pill-emerald" } else { "pill pill-cyan" }) {
+            (if is_lan { "Local" } else { "Remote" })
+        }
+    }
+}
+
+/// Addresses this viewer streamed from, and the times they had several streams running.
+fn ip_history(detail: &UserDetailAnalytics, zone: Tz) -> Markup {
+    let overlap = |c: &ConcurrentStreams| {
+        html! {
+            li class="overlap" {
+                div class="overlap-head" {
+                    b { (clock_range(c.started_at, c.ended_at, zone)) }
+                    span class="pill pill-amber" { (c.peak) " at once" }
+                    @if c.distinct_ips > 1 {
+                        span class="pill pill-rose" { (c.distinct_ips) " different IPs" }
+                    }
+                }
+                ul {
+                    @for s in &c.streams {
+                        li {
+                            span { (full_title(s)) }
+                            small {
+                                (s.ip_address.as_deref().unwrap_or("IP not recorded")) " · " (s.device_name) " · "
+                                (s.started_at.with_timezone(&zone).format("%H:%M")) "–" (s.ended_at.with_timezone(&zone).format("%H:%M"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    html! {
+        section data-widget="ips" class="panel" {
+            div class="panel-head" {
+                h2 class="panel-title" { "IP history" }
+                span class="panel-sub" {
+                    @let known = detail.ip_history.iter().filter(|r| r.ip_address.is_some()).count();
+                    (known) (if known == 1 { " address" } else { " addresses" }) " · "
+                    (if detail.concurrent_total == 0 { "No concurrent streams".to_string() }
+                     else if detail.concurrent_total == 1 { "Concurrent streams once".to_string() }
+                     else { format!("Concurrent streams {} times", detail.concurrent_total) })
+                }
+            }
+            div class="panel-body-tight table-scroll ip-table" {
+                table class="data-table" {
+                    thead { tr {
+                        th { "IP address" } th { "Concurrent" } th { "Last used" } th { "First used" } th { "Plays" }
+                        th { "Watch time" } th { "Devices" }
+                    } }
+                    tbody {
+                        @if detail.ip_history.is_empty() {
+                            tr { td colspan="7" class="sub" { "No plays in this period." } }
+                        }
+                        @for r in &detail.ip_history {
+                            tr {
+                                td {
+                                    @if let Some(ip) = &r.ip_address {
+                                        span class="mono" { (ip) } " " (network_pill(r.is_lan))
+                                    } @else {
+                                        span class="sub" { "Not recorded" }
                                     }
                                 }
-                                @if let Some(br) = s.bitrate_kbps {
-                                    span class="pill pill-slate" { (format!("{:.1} Mbps", br as f64 / 1000.0)) }
+                                td {
+                                    @if r.concurrent_count > 0 {
+                                        span class="pill pill-amber" { (r.concurrent_count) (if r.concurrent_count == 1 { " time" } else { " times" }) }
+                                    } @else { "—" }
                                 }
-                                div style="text-align:right; min-width:95px;" class="mono" {
-                                    div style="font-weight:700; color:#f8fafc;" { (fmt_duration_short(s.duration_secs)) }
-                                    div style="font-size:12px; color:var(--text-dim);" {
-                                        (format!("{:.0}%", s.percent_complete))
-                                        @if s.paused_secs > 0 {
-                                            " · ⏸ " (fmt_duration_short(s.paused_secs))
-                                        }
-                                    }
+                                td { (r.last_seen.with_timezone(&zone).format("%b %-d, %Y %H:%M")) }
+                                td { (r.first_seen.with_timezone(&zone).format("%b %-d, %Y %H:%M")) }
+                                td { (fmt_int(r.play_count)) }
+                                td { (fmt_duration_short(r.total_watch_secs)) }
+                                td title=(r.devices.join(", ")) {
+                                    (r.devices.iter().take(2).cloned().collect::<Vec<_>>().join(", "))
+                                    @if r.devices.len() > 2 { " +" (r.devices.len() - 2) }
                                 }
                             }
                         }
+                    }
+                }
+            }
+            @if !detail.concurrent_streams.is_empty() {
+                div class="panel-body overlaps" {
+                    h3 { "Concurrent streams" }
+                    ul { @for c in detail.concurrent_streams.iter().take(5) { (overlap(c)) } }
+                    @if detail.concurrent_streams.len() > 5 {
+                        details {
+                            summary { "Show " (detail.concurrent_streams.len() - 5) " more" }
+                            ul { @for c in detail.concurrent_streams.iter().skip(5) { (overlap(c)) } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Recent sessions as a row of poster cards, newest first.
+fn session_strip(detail: &UserDetailAnalytics, zone: Tz) -> Markup {
+    html! {
+        section data-widget="sessions" class="panel" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { "Session history" }
+                    div class="panel-sub" { "Newest first. Scroll sideways for earlier sessions." }
+                }
+                a class="btn btn-sm" href=(format!("/history?user_id={}", url_enc(&detail.user.user_id))) { "Full history →" }
+            }
+            @if detail.recent_sessions.is_empty() {
+                div class="panel-body" { p class="sub" { "No sessions in this period." } }
+            } @else {
+                ol class="session-strip" tabindex="0" aria-label="Session history" {
+                    @for s in &detail.recent_sessions { (session_card(s, detail.range, zone)) }
+                }
+            }
+        }
+    }
+}
+
+fn session_card(s: &PlaybackSession, range: TimeRange, zone: Tz) -> Markup {
+    let title = s.series_name.as_deref().unwrap_or(&s.item_name);
+    let kind = match s.media_type {
+        MediaType::Movie => Some("movie"),
+        MediaType::Episode => Some("series"),
+        _ => None,
+    };
+    let (start, end) = (
+        s.started_at.with_timezone(&zone),
+        s.ended_at.with_timezone(&zone),
+    );
+    html! {
+        li class="session" {
+            div class="session-when" {
+                b { (start.format("%a, %b %-d")) }
+                small { (start.format("%H:%M")) "–" (end.format("%H:%M")) }
+            }
+            a href=(format!("/media?title={}&range={}", url_enc(title), range.code())) title=(full_title(s)) {
+                (poster(kind, title))
+                span class="session-bar" { span style=(format!("width:{:.0}%", s.percent_complete.clamp(0.0, 100.0))) {} }
+                b class="session-title" { (title) }
+            }
+            small class="session-episode" {
+                @if s.series_name.is_some() {
+                    @if let Some(code) = episode_code(s) { (code) " · " }
+                    (s.item_name)
+                } @else { (s.media_type.label()) }
+            }
+            div class="session-watched" {
+                (fmt_duration_short(s.duration_secs)) " · " (format!("{:.0}%", s.percent_complete))
+            }
+            div { span class=(play_method_pill(s.play_method)) { (s.play_method.label()) } }
+            details {
+                summary { "Details" }
+                dl {
+                    dt { "Date" } dd { (start.format("%Y-%m-%d")) }
+                    dt { "Player" } dd { (s.client_name) " on " (s.device_name) }
+                    @if let Some(ip) = &s.ip_address { dt { "IP" } dd { (ip) } }
+                    @if s.paused_secs > 0 { dt { "Paused" } dd { (fmt_duration_short(s.paused_secs)) } }
+                    @if s.resolution.is_some() || s.video_codec.is_some() || s.bitrate_kbps.is_some() {
+                        dt { "Quality" }
+                        dd {
+                            @if let Some(r) = &s.resolution { (r) " " }
+                            @if let Some(c) = &s.video_codec {
+                                (c.to_uppercase())
+                                @if let Some(t) = &s.target_video_codec { "→" (t.to_uppercase()) }
+                                " "
+                            }
+                            @if let Some(br) = s.bitrate_kbps { (format!("{:.1} Mbps", br as f64 / 1000.0)) }
+                        }
+                    }
+                    dt { "Source" } dd {
+                        (s.source_badge())
+                        @if s.raw_username != s.username { " (as " (s.raw_username) ")" }
                     }
                 }
             }

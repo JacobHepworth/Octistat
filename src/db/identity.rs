@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use chrono::Utc;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::{Database, parse_dt_opt};
 use crate::models::{
@@ -97,11 +97,21 @@ impl Database {
         matched_by: &str,
     ) -> Result<usize> {
         if source_user_id == target_user_id {
-            bail!("Cannot match a user to themselves");
+            bail!("Choose two different accounts");
         }
 
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
+
+            // Moving an already linked account: undo that link first so its own accounts move with it.
+            let already_linked: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM user_identity_links WHERE source_user_id = ?1)",
+                params![source_user_id],
+                |r| r.get(0),
+            )?;
+            if already_linked {
+                detach_user_tx(&tx, source_user_id)?;
+            }
 
             // Resolve if target itself was merged into someone else (prevent chains!)
             let final_target_id: String = tx
@@ -114,7 +124,7 @@ impl Database {
                 .ok_or_else(|| anyhow::anyhow!("Target user '{}' does not exist", target_user_id))?;
 
             if final_target_id == source_user_id {
-                bail!("Circular user identity link detected");
+                bail!("These accounts are already combined");
             }
 
             let target_display: String = tx.query_row(
@@ -138,12 +148,13 @@ impl Database {
             tx.execute(
                 "
                 INSERT INTO user_identity_links (
-                    source_user_id, source_username, source_origin, target_user_id, matched_by, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    source_user_id, source_username, source_origin, target_user_id, matched_by, created_at, via_user_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7, ?4))
                 ON CONFLICT(source_user_id) DO UPDATE SET
                     target_user_id = excluded.target_user_id,
                     matched_by = excluded.matched_by,
-                    created_at = excluded.created_at
+                    created_at = excluded.created_at,
+                    via_user_id = excluded.via_user_id
                 ",
                 params![
                     source_user_id,
@@ -152,12 +163,14 @@ impl Database {
                     final_target_id,
                     matched_by,
                     now_str,
+                    target_user_id,
                 ],
             )?;
 
-            // Flatten any prior links that pointed to source_user_id so they point directly to final_target_id
+            // Flatten any prior links that pointed to source_user_id so they point directly to final_target_id,
+            // remembering the account they came through so unlinking can restore them
             tx.execute(
-                "UPDATE user_identity_links SET target_user_id = ?2 WHERE target_user_id = ?1",
+                "UPDATE user_identity_links SET via_user_id = COALESCE(via_user_id, target_user_id), target_user_id = ?2 WHERE target_user_id = ?1",
                 params![source_user_id, final_target_id],
             )?;
 
@@ -195,38 +208,12 @@ impl Database {
     }
 
     /// Unlinks a previously matched `source_user_id`, restoring its sessions back to its own independent profile.
+    /// Accounts that were linked to it before it was merged come back with it.
     pub fn unlink_user_identity(&self, source_user_id: &str) -> Result<usize> {
         self.with_conn(|conn| {
             let tx = conn.transaction()?;
 
-            tx.execute(
-                "DELETE FROM user_identity_links WHERE source_user_id = ?1",
-                params![source_user_id],
-            )?;
-            tx.execute(
-                "UPDATE users SET merged_into = NULL WHERE user_id = ?1",
-                params![source_user_id],
-            )?;
-
-            let restored_name: String = tx
-                .query_row(
-                    "SELECT COALESCE(NULLIF(friendly_name, ''), username) FROM users WHERE user_id = ?1",
-                    params![source_user_id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or_else(|| source_user_id.to_string());
-
-            let restored = tx.execute(
-                "
-                UPDATE playback_sessions
-                SET user_id = raw_user_id,
-                    username = COALESCE(NULLIF(?2, ''), raw_username)
-                WHERE raw_user_id = ?1
-                ",
-                params![source_user_id, restored_name],
-            )?;
-
+            let restored = detach_user_tx(&tx, source_user_id)?;
             tx.commit()?;
             Ok(restored)
         })
@@ -244,7 +231,8 @@ impl Database {
                        COALESCE(NULLIF(tu.friendly_name, ''), tu.username, l.target_user_id) AS target_name,
                        l.matched_by,
                        (SELECT COUNT(*) FROM playback_sessions ps WHERE ps.raw_user_id = l.source_user_id) AS sess_cnt,
-                       l.created_at
+                       l.created_at,
+                       COALESCE(l.via_user_id, l.target_user_id)
                 FROM user_identity_links l
                 LEFT JOIN users tu ON tu.user_id = l.target_user_id
                 ORDER BY sess_cnt DESC, l.created_at DESC
@@ -260,6 +248,7 @@ impl Database {
                     target_username: row.get(4)?,
                     matched_by: row.get(5)?,
                     linked_sessions: row.get(6)?,
+                    parent_user_id: row.get(8)?,
                     created_at: parse_dt_opt(&dt_str).unwrap_or_else(Utc::now),
                 })
             })?;
@@ -405,6 +394,11 @@ impl Database {
                 sessions_affected += self.unlink_user_identity(clean)?;
                 unlinked_cnt += 1;
             }
+        }
+
+        // Release every account being moved first, so the order of the new links doesn't matter.
+        for pair in &changes.links {
+            self.unlink_user_identity(pair.source_user_id.trim())?;
         }
 
         for pair in &changes.links {
@@ -584,14 +578,17 @@ impl Database {
                         .cmp(&b.display_name.to_lowercase())
                 })
         });
+        let independent = target_nodes
+            .iter()
+            .filter(|n| n.merged_into.is_none())
+            .count();
         let target_plays: i64 = target_nodes.iter().map(|n| n.unified_session_count).sum();
         columns.push(PatchbayColumn {
             column_id: "current_targets".to_string(),
             title: "Current Server Users".to_string(),
             subtitle: format!(
                 "{} canonical profiles · {} unified plays",
-                target_nodes.len(),
-                target_plays
+                independent, target_plays
             ),
             badge_style: "cyan".to_string(),
             is_target_column: true,
@@ -603,6 +600,62 @@ impl Database {
             active_links,
         })
     }
+}
+
+/// Makes `user_id` independent again, along with every account linked through it.
+fn detach_user_tx(conn: &Connection, user_id: &str) -> Result<usize> {
+    conn.execute(
+        "DELETE FROM user_identity_links WHERE source_user_id = ?1",
+        params![user_id],
+    )?;
+    conn.execute(
+        "UPDATE users SET merged_into = NULL WHERE user_id = ?1",
+        params![user_id],
+    )?;
+
+    let display: String = conn
+        .query_row(
+            "SELECT COALESCE(NULLIF(friendly_name, ''), username) FROM users WHERE user_id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| user_id.to_string());
+
+    // `via_user_id` is the account a link was first made to, so the links form a tree.
+    let linked: Vec<String> = conn
+        .prepare(
+            "
+            WITH RECURSIVE linked(id) AS (
+                SELECT source_user_id FROM user_identity_links WHERE via_user_id = ?1
+                UNION
+                SELECT l.source_user_id FROM user_identity_links l JOIN linked ON l.via_user_id = linked.id
+            )
+            SELECT id FROM linked
+            ",
+        )?
+        .query_map(params![user_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    for id in &linked {
+        conn.execute(
+            "UPDATE user_identity_links SET target_user_id = ?2, via_user_id = NULLIF(via_user_id, ?2) WHERE source_user_id = ?1",
+            params![id, user_id],
+        )?;
+        conn.execute(
+            "UPDATE users SET merged_into = ?2 WHERE user_id = ?1",
+            params![id, user_id],
+        )?;
+    }
+
+    let mut restored = 0;
+    for id in linked.iter().map(String::as_str).chain([user_id]) {
+        restored += conn.execute(
+            "UPDATE playback_sessions SET user_id = ?2, username = COALESCE(NULLIF(?3, ''), raw_username) WHERE raw_user_id = ?1",
+            params![id, user_id, display],
+        )?;
+    }
+    Ok(restored)
 }
 
 fn normalize_handle(s: &str) -> String {

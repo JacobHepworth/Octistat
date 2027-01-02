@@ -1,7 +1,7 @@
-use maud::{DOCTYPE, Markup, PreEscaped, html};
+use maud::{DOCTYPE, Markup, html};
 
 use crate::models::MediaServer;
-use crate::ui::layout::{DASHBOARD_CSS, OCTOPUS_FAVICON_URI, render_octopus_icon};
+use crate::ui::layout::{OCTOPUS_FAVICON_URI, render_octopus_icon, theme_head};
 
 pub fn render_setup_page(
     error_msg: Option<&str>,
@@ -17,7 +17,7 @@ pub fn render_setup_page(
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { "Initial Setup — Octistat" }
                 link rel="icon" type="image/svg+xml" href=(OCTOPUS_FAVICON_URI.as_str());
-                style { (PreEscaped(DASHBOARD_CSS)) }
+                (theme_head())
             }
             body class="auth" {
                 div class="panel" {
@@ -30,7 +30,7 @@ pub fn render_setup_page(
                         }
 
                         @if let Some(err) = error_msg {
-                            div role="alert" style="padding:10px 12px; border-radius:7px; background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:#fda4af; font-size:12.5px;" {
+                            div role="alert" style="padding:10px 12px; border-radius:7px; background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:var(--danger-ink); font-size:12.5px;" {
                                 (err)
                             }
                         }
@@ -145,7 +145,7 @@ pub fn render_login_page(
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { "Sign In — Octistat" }
                 link rel="icon" type="image/svg+xml" href=(OCTOPUS_FAVICON_URI.as_str());
-                style { (PreEscaped(DASHBOARD_CSS)) }
+                (theme_head())
             }
             body class="auth" {
                 div class="panel" {
@@ -165,7 +165,7 @@ pub fn render_login_page(
                         }
 
                         @if let Some(err) = error_msg {
-                            div role="alert" style="padding:9px 12px; border-radius:7px; background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:#fda4af; font-size:12px;" {
+                            div role="alert" style="padding:9px 12px; border-radius:7px; background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:var(--danger-ink); font-size:12px;" {
                                 (err)
                             }
                         }

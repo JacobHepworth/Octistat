@@ -2197,6 +2197,24 @@ async fn popular_titles_rank_by_viewers_and_proxy_jellyfin_posters() {
         let (status, _, _) = get_as(&app, "", &format!("/api/v1/poster?{query}")).await;
         assert_eq!(status, expected, "{query}");
     }
+
+    // Viewers get posters only for titles they watched themselves.
+    let token = db
+        .create_media_sso_session("bob", "bob", false, "jellyfin")
+        .unwrap();
+    let app = build_router(AppState::new(
+        db.clone(),
+        TelemetryEngine::new(db.clone()),
+        true,
+    ));
+    let cookie = format!("octistat_session={token}");
+    for (query, expected) in [
+        ("kind=movie&title=From%20Plex", StatusCode::OK),
+        ("kind=movie&title=Long%20Solo", StatusCode::NOT_FOUND),
+    ] {
+        let (status, _, _) = get_as(&app, &cookie, &format!("/api/v1/poster?{query}")).await;
+        assert_eq!(status, expected, "{query}");
+    }
 }
 
 /// Signs in and returns the redirect target with the session cookie.
@@ -2382,6 +2400,110 @@ async fn viewers_see_only_their_own_data_and_admins_see_everything() {
     assert!(status == StatusCode::OK && body.contains("Bob Secret"));
 }
 
+#[test]
+fn ip_history_reports_concurrent_streams() {
+    let db = Database::open_in_memory().unwrap();
+    let base = chrono::Utc::now() - chrono::Duration::hours(30);
+    let add = |id: &str, title: &str, from: i64, to: i64, ip: Option<&str>, client: &str| {
+        let mut s = history_session(id, base + chrono::Duration::minutes(from));
+        s.ended_at = base + chrono::Duration::minutes(to);
+        s.duration_secs = (to - from) * 60;
+        s.item_name = title.into();
+        s.ip_address = ip.map(Into::into);
+        s.client_name = client.into();
+        assert!(db.insert_playback_session(&s).unwrap());
+    };
+    let (home, away) = (Some("192.168.1.5"), Some("203.0.113.9"));
+    // Back to back is not concurrent, and neither is one play recorded by two sources.
+    add("a", "First", 0, 60, home, "Infuse");
+    add("b", "Second", 60, 120, home, "Infuse");
+    add("b2", "Second", 61, 120, home, "Tautulli");
+    // Two addresses at once. The second stream moves to its next title partway through.
+    add("c", "Long", 300, 420, home, "Infuse");
+    add("d", "Part one", 330, 360, away, "Infuse");
+    add("e", "Part two", 361, 390, away, "Infuse");
+    // Estimated plays have no real start time.
+    add(
+        "f",
+        "Guess",
+        300,
+        420,
+        None,
+        "Plex watch history (estimated)",
+    );
+
+    let detail = db
+        .user_detail_analytics("usr_archive", TimeRange::All)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.concurrent_total, 1);
+    let overlap = &detail.concurrent_streams[0];
+    assert_eq!((overlap.peak, overlap.distinct_ips), (2, 2));
+    assert_eq!(overlap.streams.len(), 3);
+    assert_eq!((overlap.ended_at - overlap.started_at).num_minutes(), 60);
+
+    let rows: Vec<_> = detail
+        .ip_history
+        .iter()
+        .map(|r| {
+            let ip = r.ip_address.as_deref();
+            (ip, r.is_lan, r.play_count, r.concurrent_count)
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [(home, true, 4, 1), (away, false, 2, 1), (None, true, 1, 0)]
+    );
+}
+
+#[tokio::test]
+async fn user_page_layout_is_shared_and_only_administrators_change_it() {
+    let (db, app) = viewer_access_app().await;
+    let (_, boss) = sign_in(&app, "boss").await;
+    let (_, alice) = sign_in(&app, "alice").await;
+    let save = |cookie: &str, layout: &str| {
+        let request = Request::post("/api/v1/users/layout")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("layout={layout}")))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let layout = r#"{"order":["sessions","ips"],"sections":["ips"],"pairs":[]}"#;
+    assert_eq!(save(&alice, layout).await, StatusCode::FORBIDDEN);
+    assert!(db.user_page_layout().unwrap().is_none());
+    for bad in [
+        "nonsense",
+        r#"{"order":["<b>"],"sections":["ips"],"pairs":[]}"#,
+        r#"{"order":["ips"],"sections":[],"pairs":[]}"#,
+    ] {
+        assert_eq!(save(&boss, bad).await, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(save(&boss, layout).await, StatusCode::NO_CONTENT);
+
+    // Every user's page gets it, and only administrators get the editor.
+    let embedded = layout.replace('"', "&quot;");
+    for (cookie, uri, editor) in [
+        (&boss, "/users/alice-id", true),
+        (&boss, "/users/bob-id", true),
+        (&alice, "/users/alice-id", false),
+    ] {
+        let (status, _, page) = get_as(&app, cookie, uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(&embedded), "{uri}");
+        assert_eq!(page.contains("id=\"customize\""), editor, "{uri}");
+    }
+    let (_, _, page) = get_as(&app, &alice, "/users/alice-id").await;
+    assert!(page.contains("<h1>alice’s Data</h1>"));
+    assert!(page.contains("/api/v1/poster?kind=movie&amp;title=Alice%20Film"));
+
+    // The genre page covers everyone, so viewers are sent to their own page.
+    let (status, _, page) = get_as(&app, &boss, "/genres?range=all").await;
+    assert!(status == StatusCode::OK && page.contains("alice") && page.contains("bob"));
+    assert_eq!(get_as(&app, &alice, "/genres").await.1, "/users/alice-id");
+}
+
 #[tokio::test]
 async fn viewer_sessions_follow_account_links_and_the_sign_in_setting() {
     let (db, app) = viewer_access_app().await;
@@ -2407,6 +2529,136 @@ async fn viewer_sessions_follow_account_links_and_the_sign_in_setting() {
     assert_eq!(get_as(&app, &bob, "/users/bob-id").await.1, "/login");
     assert!(sign_in(&app, "bob").await.0.starts_with("/login?error="));
     assert_eq!(sign_in(&app, "boss").await.0, "/");
+}
+
+#[tokio::test]
+async fn two_current_accounts_can_be_combined_and_separated() {
+    let (db, app) = viewer_access_app().await;
+    let (_, boss) = sign_in(&app, "boss").await;
+    sign_in(&app, "alice").await;
+    sign_in(&app, "bob").await;
+    let mut old = history_session("old", chrono::Utc::now() - chrono::Duration::hours(9));
+    old.user_id = "tautulli:old".into();
+    old.username = "old".into();
+    old.item_name = "Old Import".into();
+    db.insert_playback_session(&old).unwrap();
+    let mut imported = db.list_all_users().unwrap()[0].clone();
+    imported.user_id = "tautulli:old".into();
+    imported.username = "old".into();
+    imported.friendly_name = None;
+    imported.origin = "tautulli_plex".into();
+    imported.is_current_server_user = false;
+    db.upsert_user(&imported).unwrap();
+    db.link_user_identity("tautulli:old", "bob-id", "manual")
+        .unwrap();
+
+    let post = |uri: &'static str, form: &'static str| {
+        let (app, boss) = (app.clone(), boss.clone());
+        async move {
+            let res = app
+                .oneshot(
+                    Request::post(uri)
+                        .header("cookie", boss)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        }
+    };
+    let plays = |id: &str| {
+        db.user_detail_analytics(id, TimeRange::All)
+            .unwrap()
+            .unwrap()
+            .summary
+            .play_count
+    };
+    let is_destination = |id: &str| {
+        let data = db.identity_patchbay_data().unwrap();
+        data.columns
+            .last()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|n| n.user_id == id && n.merged_into.is_none())
+    };
+    assert_eq!((plays("alice-id"), plays("bob-id")), (1, 2));
+
+    post(
+        "/api/v1/users/link",
+        "source_user_id=bob-id&target_user_id=alice-id",
+    )
+    .await;
+    assert_eq!(plays("alice-id"), 3);
+    assert!(!is_destination("bob-id"));
+    // The board nests each account under the one it was linked to directly.
+    let parents = || {
+        let links = db.list_user_identity_links().unwrap();
+        let mut pairs: Vec<_> = links
+            .into_iter()
+            .map(|l| (l.source_user_id, l.parent_user_id))
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    let nested = vec![pair("bob-id", "alice-id"), pair("tautulli:old", "bob-id")];
+    assert_eq!(parents(), nested);
+    let (_, _, page) = get_as(&app, &boss, "/settings").await;
+    assert!(page.contains(
+        "{&quot;source&quot;:&quot;tautulli:old&quot;,&quot;target&quot;:&quot;bob-id&quot;}"
+    ));
+    // Matching into a nested account keeps it there.
+    db.unlink_user_identity("tautulli:old").unwrap();
+    db.link_user_identity("tautulli:old", "bob-id", "manual")
+        .unwrap();
+    assert_eq!((parents(), plays("alice-id")), (nested, 3));
+
+    // New plays on the combined account follow it, and a reverse link is refused.
+    let mut new = history_session("new", chrono::Utc::now() - chrono::Duration::hours(1));
+    new.user_id = "bob-id".into();
+    db.insert_playback_session(&new).unwrap();
+    assert_eq!(plays("alice-id"), 4);
+    assert!(
+        db.link_user_identity("alice-id", "bob-id", "manual")
+            .is_err()
+    );
+
+    // Chains keep their shape: moving Alice and back leaves Bob and his import with her.
+    db.link_user_identity("alice-id", "boss-id", "manual")
+        .unwrap();
+    assert_eq!(plays("boss-id"), 4);
+    db.unlink_user_identity("alice-id").unwrap();
+    assert_eq!(plays("alice-id"), 4);
+
+    // One save can turn the nesting around, whatever order the links arrive in.
+    let link = |a: &str, b: &str| BatchLinkPair {
+        source_user_id: a.into(),
+        target_user_id: b.into(),
+    };
+    db.apply_batch_identity_changes(&BatchIdentityChanges {
+        links: vec![link("alice-id", "bob-id"), link("bob-id", "boss-id")],
+        unlinks: vec![],
+    })
+    .unwrap();
+    assert_eq!(plays("boss-id"), 4);
+    assert!(parents().contains(&pair("alice-id", "bob-id")));
+    db.apply_batch_identity_changes(&BatchIdentityChanges {
+        links: vec![link("bob-id", "alice-id")],
+        unlinks: vec!["alice-id".into()],
+    })
+    .unwrap();
+    assert_eq!(plays("alice-id"), 4);
+
+    // Separating returns Bob's plays and the import matched to him.
+    post("/api/v1/users/unlink", "source_user_id=bob-id").await;
+    assert_eq!((plays("alice-id"), plays("bob-id")), (1, 3));
+    assert!(is_destination("bob-id"));
+    let links = db.list_links_for_target("bob-id").unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].source_user_id, "tautulli:old");
 }
 
 #[tokio::test]

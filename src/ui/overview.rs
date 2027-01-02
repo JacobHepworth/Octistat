@@ -7,7 +7,7 @@ use crate::charts::{
     render_polar_clock_24h, render_sparkline, render_weekday_hour_heatmap,
 };
 use crate::models::{
-    ActiveStream, MediaType, OverviewAnalytics, PlayMethod, TimeRange, TopTitleStat,
+    ActiveStream, MediaType, OverviewAnalytics, PlayMethod, TimeRange, TopTitleStat, UserGenreMix,
     is_plex_product,
 };
 use crate::ui::layout::{fmt_bytes, fmt_int, zone_label};
@@ -116,7 +116,7 @@ fn daily(data: &OverviewAnalytics, zone: Tz) -> Markup {
                 span style="--color:var(--tv)" {"TV"}
                 span style="--color:var(--film)" {"Movies"}
                 span style="--color:var(--audio)" {"Audio"}
-                @if days.iter().any(|d|d.other_secs>0) { span style="--color:#c3b4d6" {"Other"} }
+                @if days.iter().any(|d|d.other_secs>0) { span style="--color:var(--live)" {"Other"} }
             }
             div class="plot" {
                 @for i in 0..=3 {
@@ -128,7 +128,7 @@ fn daily(data: &OverviewAnalytics, zone: Tz) -> Markup {
                     @for (idx,d) in days.iter().enumerate() {
                         @let tip = format!("{} · {} · {} sessions",d.date,fmt_duration_short(d.total_secs()),d.play_count);
                         a class="day" href=(history_period_href(d.date, monthly, ChartScope::default())) data-tip=(tip) aria-label=(tip) {
-                            @for (v,color) in [(d.episode_secs,"var(--tv)"),(d.movie_secs,"var(--film)"),(d.audio_secs,"var(--audio)"),(d.other_secs,"#c3b4d6")] {
+                            @for (v,color) in [(d.episode_secs,"var(--tv)"),(d.movie_secs,"var(--film)"),(d.audio_secs,"var(--audio)"),(d.other_secs,"var(--live)")] {
                                 @if v>0 { i class="hours" style=(format!("--color:{color};height:{}%",v as f64/(108.*step))) {} }
                             }
                             i class="sessions" style=(format!("--color:var(--accent);height:{}%",d.play_count as f64*100./(3.*count_step))) {}
@@ -172,27 +172,74 @@ fn render_user_genre_pies(data: &OverviewAnalytics) -> Markup {
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { "Genre mix by viewer" }
-                    div class="panel-sub" { "Watch time share by genre for each viewer in this period." }
+                    div class="panel-sub" { "Watch time share by genre for the most active viewers in this period." }
+                }
+                a class="btn btn-sm" href=(format!("/genres?range={}", data.range.code())) { "All viewers" }
+            }
+            div class="panel-body genre-pies" { (genre_pies(&data.user_genres, data.range)) }
+        }
+    }
+}
+
+/// Every viewer's genre mix (`/genres`).
+pub fn render_genres_page(mixes: &[UserGenreMix], range: TimeRange) -> Markup {
+    html! {
+        section class="panel" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { (mixes.len()) (if mixes.len() == 1 { " viewer" } else { " viewers" }) }
+                    div class="panel-sub" { "Watch time share by genre, most active viewers first." }
+                }
+                a class="btn btn-sm" href=(format!("/?range={}", range.code())) { "← Overview" }
+            }
+            div class="panel-body genre-pies" { (genre_pies(mixes, range)) }
+        }
+    }
+}
+
+fn genre_pies(mixes: &[UserGenreMix], range: TimeRange) -> Markup {
+    html! {
+        @if mixes.is_empty() {
+            p class="sub" { "No viewer genre data in this period." }
+        }
+        @for (i, mix) in mixes.iter().enumerate() {
+            article class="genre-pie" {
+                h3 {
+                    span class="sub" { (i + 1) ". " }
+                    a class="row-link" href=(format!("/users/{}?range={}", url_enc(&mix.user_id), range.code())) { (mix.username) }
+                }
+                p class="sub" {
+                    (fmt_duration_short(mix.preferences.total_secs)) " watched · "
+                    (fmt_int(mix.play_count)) (if mix.play_count == 1 { " play" } else { " plays" })
+                }
+                @if mix.preferences.genres.is_empty() {
+                    p class="sub" { "No genre tags for this viewer." }
+                } @else {
+                    (genre_donut(&mix.preferences, 6))
                 }
             }
-            div class="panel-body genre-pies" {
-                @if data.user_genres.is_empty() {
-                    p class="sub" { "No viewer genre data in this period." }
-                }
-                @for mix in &data.user_genres {
-                    article class="genre-pie" {
-                        h3 { a class="row-link" href=(format!("/users/{}?range={}", url_enc(&mix.user_id), data.range.code())) { (mix.username) } }
-                        @if mix.preferences.genres.is_empty() {
-                            p class="sub" { "No genre tags for this viewer." }
-                        } @else {
-                            (render_donut_chart(
-                                &genre_breakdown(&mix.preferences.genres, 6),
-                                &format!("{:.0}%", 100.0 * mix.preferences.tagged_secs as f64 / mix.preferences.total_secs.max(1) as f64),
-                                "TAGGED"
-                            ))
-                        }
-                    }
-                }
+        }
+    }
+}
+
+pub(crate) fn genre_donut(preferences: &crate::preferences::Preferences, limit: usize) -> Markup {
+    let tagged = 100.0 * preferences.tagged_secs as f64 / preferences.total_secs.max(1) as f64;
+    render_donut_chart(
+        &genre_breakdown(&preferences.genres, limit),
+        &format!("{tagged:.0}%"),
+        "TAGGED",
+    )
+}
+
+/// The image, or the title when there is no poster to load.
+pub(crate) fn poster(kind: Option<&str>, title: &str) -> Markup {
+    html! {
+        // The title shows through until the poster loads, or if there is none.
+        span class="poster" {
+            span aria-hidden="true" { (title) }
+            @if let Some(kind) = kind {
+                img src=(format!("/api/v1/poster?kind={kind}&title={}", url_enc(title)))
+                    alt="" loading="lazy" decoding="async" onerror="this.remove()";
             }
         }
     }
@@ -210,12 +257,7 @@ fn poster_row(heading: &str, kind: &str, titles: &[TopTitleStat], range: TimeRan
                         @for t in titles {
                             li {
                                 a href=(format!("/media?title={}&range={}", url_enc(&t.title), range.code())) {
-                                    // The title shows through until the poster loads, or if there is none.
-                                    span class="poster" {
-                                        span aria-hidden="true" { (t.title) }
-                                        img src=(format!("/api/v1/poster?kind={kind}&title={}", url_enc(&t.title)))
-                                            alt="" loading="lazy" decoding="async" onerror="this.remove()";
-                                    }
+                                    (poster(Some(kind), &t.title))
                                     b title=(t.title) { (t.title) }
                                 }
                                 small {
@@ -240,6 +282,48 @@ fn render_popular(data: &OverviewAnalytics) -> Markup {
     }
 }
 
+/// The layout editor driven by `overview.js`. The user page has only sections to arrange.
+pub(crate) fn layout_dialog(user_page: bool) -> Markup {
+    html! {
+        dialog id="home-settings" aria-labelledby="settings-title" {
+            form method="dialog" {
+                div class="panel-head" {
+                    h2 id="settings-title" {(if user_page {"Customize user pages"} else {"Customize overview"})}
+                    button type="button" class="btn" id="close-settings" {"Cancel"}
+                }
+                div class="settings-body" {
+                    p class="sub" {
+                        (if user_page {
+                            "Choose what to show and drag sections into place. This layout applies to every user’s page, for everyone who signs in."
+                        } else {
+                            "Choose what to show and drag sections into place. Saved in this browser."
+                        })
+                    }
+                    div class="actions" {
+                        button type="button" class="btn" id="show-all" {"Show all"}
+                        button type="button" class="btn" id="compact" {"Compact"}
+                        button type="button" class="btn" id="defaults" {"Reset to defaults"}
+                    }
+                    @if !user_page {
+                        h3 {"Summary metrics"}
+                        div id="metric-options" class="options" {}
+                        h3 {"Stream details and trends"}
+                        div id="field-options" class="options" {}
+                    }
+                    h3 {"Sections"}
+                    p class="sub" id="section-help" {"Drag a card onto the side of another to put them side by side, or between rows for full width. With the keyboard, use the arrow keys on a card’s handle. Pairs stack on narrow screens."}
+                    div id="section-options" {}
+                    p class="sub" id="section-status" role="status" {}
+                }
+                div class="panel-head" {
+                    small role="alert" id="settings-error" {}
+                    button class="btn btn-primary" {"Save layout"}
+                }
+            }
+        }
+    }
+}
+
 pub fn render_overview(
     data: &OverviewAnalytics,
     active_streams: &[ActiveStream],
@@ -259,34 +343,7 @@ pub fn render_overview(
         }};
     }
     html! {
-        dialog id="home-settings" aria-labelledby="settings-title" {
-            form method="dialog" {
-                div class="panel-head" {
-                    h2 id="settings-title" {"Customize overview"}
-                    button type="button" class="btn" id="close-settings" {"Cancel"}
-                }
-                div class="settings-body" {
-                    p class="sub" {"Choose what to show and drag sections into place. Saved in this browser."}
-                    div class="actions" {
-                        button type="button" class="btn" id="show-all" {"Show all"}
-                        button type="button" class="btn" id="compact" {"Compact"}
-                        button type="button" class="btn" id="defaults" {"Reset to defaults"}
-                    }
-                    h3 {"Summary metrics"}
-                    div id="metric-options" class="options" {}
-                    h3 {"Stream details and trends"}
-                    div id="field-options" class="options" {}
-                    h3 {"Sections"}
-                    p class="sub" id="section-help" {"Drag a card onto the side of another to put them side by side, or between rows for full width. With the keyboard, use the arrow keys on a card’s handle. Pairs stack on narrow screens."}
-                    div id="section-options" {}
-                    p class="sub" id="section-status" role="status" {}
-                }
-                div class="panel-head" {
-                    small role="alert" id="settings-error" {}
-                    button class="btn btn-primary" {"Save layout"}
-                }
-            }
-        }
+        (layout_dialog(false))
         p id="settings-status" role="status" hidden {}
         @if data.total_plays==0 {
             div class="panel panel-body" {"No sessions in this period. " a class="row-link" href="/?range=all" {"Show all history"} }
@@ -318,7 +375,7 @@ pub fn render_overview(
                             @if let Some(values)=trend && data.total_plays>0 {
                                 @let days=values.len().min(data.range.days().unwrap_or(14) as usize);
                                 span data-field="trends" title=(format!("Last {days} days")) {
-                                    (render_sparkline(&values[values.len()-days..],"#74d6bd",58,22))
+                                    (render_sparkline(&values[values.len()-days..], 58,22))
                                 }
                             }
                         }
@@ -343,7 +400,7 @@ pub fn render_overview(
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { "Viewers" }
-                    div class="panel-sub" { "Select a viewer for their timeline and preferences." }
+                    div class="panel-sub" { "Select a viewer for their data and preferences." }
                 }
                 a href=(format!("/users?range={}", data.range.code())) class="btn btn-sm" { "All users" }
             }
@@ -380,9 +437,9 @@ pub fn render_overview(
                                 td class="mono" { (u.play_count) }
                                 td {
                                     div class="split-mini" title=(format!("TV: {} · Movies: {} · Audio: {}", fmt_duration_short(u.episode_secs), fmt_duration_short(u.movie_secs), fmt_duration_short(u.audio_secs))) {
-                                        div style=(format!("width:{:.1}%; background:{}", (u.episode_secs as f64 / tot) * 100.0, MediaType::Episode.color())) {}
-                                        div style=(format!("width:{:.1}%; background:{}", (u.movie_secs as f64 / tot) * 100.0, MediaType::Movie.color())) {}
-                                        div style=(format!("width:{:.1}%; background:{}", (u.audio_secs as f64 / tot) * 100.0, MediaType::Audio.color())) {}
+                                        div style=(format!("width:{:.1}%; background:{}", (u.episode_secs as f64 / tot) * 100.0, crate::charts::themed(MediaType::Episode.color()))) {}
+                                        div style=(format!("width:{:.1}%; background:{}", (u.movie_secs as f64 / tot) * 100.0, crate::charts::themed(MediaType::Movie.color()))) {}
+                                        div style=(format!("width:{:.1}%; background:{}", (u.audio_secs as f64 / tot) * 100.0, crate::charts::themed(MediaType::Audio.color()))) {}
                                     }
                                 }
                                 td class="mono" {
@@ -390,7 +447,7 @@ pub fn render_overview(
                                 }
                                 td class="mono" { (format!("{:02}:00", u.peak_hour)) }
                                 td style="color:var(--text-muted);" { (u.top_client) " · " (u.top_device) }
-                                td { (render_sparkline(&u.sparkline_14d, "#74d6bd", 92, 24)) }
+                                td { (render_sparkline(&u.sparkline_14d, 92, 24)) }
                                 td style="color:var(--text-muted); max-width:210px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" {
                                     (u.last_watched_title.as_deref().unwrap_or("—"))
                                 }

@@ -75,7 +75,7 @@ A few things work differently on Plex:
 | Page | What you can do |
 | --- | --- |
 | Overview | Expand a stream for playback details, switch between daily hours and session counts, and inspect peak load. |
-| Users | Compare viewers and inspect a viewer’s timeline, habits, and preferences. |
+| Users | Compare viewers and open a viewer’s data page for their timeline, sessions, IP history, habits, and preferences. |
 | Libraries | Compare collections and open a title to review viewers, episode retention, and playback history. |
 | Network | Review bandwidth, local and remote traffic, client devices, and transcode causes. |
 | History | Search sessions, filter by viewer, media, method, or source, and expand a row for original account and device details. |
@@ -83,11 +83,21 @@ A few things work differently on Plex:
 
 ### Viewing preferences
 
-On **Overview**, select **Customize** to choose from ten activity metrics, toggle stream details and sparklines, or hide sections, including **Genre mix by viewer**. Drag section cards to reorder them, or drop one on the side of another to show the two side by side on wide screens. **Show all** restores every field, **Compact** keeps the essentials, and **Reset to defaults** restores the original layout. Select **Save layout** to remember your choices in this browser across date ranges. People sharing a browser profile on the same site share this layout. Only layout settings are saved in browser storage.
+On **Overview**, select **Customize** to choose from ten activity metrics, toggle stream details and sparklines, or hide sections, including **Genre mix by viewer**. Drag section cards to reorder them, or drop one on the side of another to show the two side by side on wide screens. **Show all** restores every field, **Compact** keeps the essentials, and **Reset to defaults** restores the original layout. Select **Save layout** to remember your choices in this browser across date ranges. People sharing a browser profile on the same site share this layout. Layout settings are saved in browser storage.
+
+Choose a **Theme** at the bottom of the sidebar. **Ink** is the default. **Abyss** is navy, **Kelp** is green, **Anemone** is plum and orchid, and **Shoreline** is light with a teal sidebar. The choice is saved in this browser and also applies to the sign-in page.
 
 **All** and **Last 12 Months** include the full selected history. When **All** covers more than 180 days, the activity chart groups watch time by month so earlier years stay visible. The Now playing panel refreshes as streams start, pause, or stop.
 
-Overview and individual timelines rank genres and media categories by watch time in the selected period. Each viewer timeline also shows a genre pie chart, and Overview can show one pie per viewer. Each session contributes its full duration to one media category. Genres share that time equally. A 60-minute movie tagged Drama and Mystery contributes 30 minutes to each genre.
+**Genre mix by viewer** shows the eight most active viewers by watch time. Select **All viewers** to see everyone on one page.
+
+### User pages
+
+Each user's page shows their playback timeline, recent sessions with posters, preferences, and viewing habits. Select **Customize** to hide, reorder, or pair its sections. The layout is saved on the server and applies to every user's page, including what viewers see when they sign in. Only administrators can change it.
+
+**IP history** lists the addresses a user streamed from, with first and last use, devices, and how often several streams ran at once. Each of those times lists its streams and flags different IP addresses. Overlaps shorter than a minute and plays estimated from Plex watch history are not counted.
+
+Overview and user pages rank genres and media categories by watch time in the selected period. Each user page also shows a genre pie chart. Each session contributes its full duration to one media category. Genres share that time equally. A 60-minute movie tagged Drama and Mystery contributes 30 minutes to each genre.
 
 The denominator is **all watch time**. A coverage indicator shows how much has genre tags. Untagged sessions still contribute to media categories. Octistat reads tags supplied by playback and import metadata. During server metadata sync it also checks up to 50 watched items missing tags, including parent series when available. An archive without genre metadata may have only category statistics.
 
@@ -132,6 +142,10 @@ Tautulli sometimes leaves a session open for hours or months after playback ends
 
 Use **Settings → Match accounts** to review suggested links, drag or select an account and its destination, then save. Original usernames and IDs are retained. Reimporting the same sessions skips duplicates.
 
+### Combining two accounts
+
+If one person has two current accounts, such as Jellyfin and Plex, open **Settings → Match accounts** and drag one current user onto the other, then save. The account nests inside the one you keep, along with any imported accounts matched to it. Past and future plays from both appear under the account you keep, and signing in with either one shows the combined history. Select **×** on the nested account and save to undo it. Each account gets back its own plays and the imported accounts matched to it.
+
 ## Recording and configuration
 
 ### Headless recording
@@ -162,7 +176,7 @@ Octistat checkpoints live playback to SQLite on each poll, updates history durin
 - Download a SQLite snapshot under **Settings → Database** for a complete backup. Treat snapshots, server keys, webhook URLs, user history, and exports as private.
 - History CSV and JSON exports contain up to 5,000 sessions independent of page filters. JSON includes users and account links. Keep a database snapshot for recovery.
 - Complete setup on a trusted network before making the dashboard reachable. Setup requires the one-time token from the server logs. Local administrator passwords must be at least 12 characters.
-- Sign in at `/login`. Failed sign-in attempts are rate-limited. Jellyfin and Ferrofin administrators and the Plex server's owner see the whole server. Other accounts see only their own timeline, history and exports. To limit sign-in to administrators, turn off **User Personal Timeline Login** under Settings, which also ends open viewer sessions. Automation can use `X-Octistat-Key`.
+- Sign in at `/login`. Failed sign-in attempts are rate-limited. Jellyfin and Ferrofin administrators and the Plex server's owner see the whole server. Other accounts see only their own data page, history and exports. To limit sign-in to administrators, turn off **User Personal Timeline Login** under Settings, which also ends open viewer sessions. Automation can use `X-Octistat-Key`.
 - Put HTTPS in front of any public URL. Set `OCTISTAT_TRUST_PROXY=1` when a reverse proxy supplies `X-Forwarded-Proto` and `X-Forwarded-For`. It must also pass on `Host` or set `X-Forwarded-Host`, so that Plex can send people back to the right address. Set `OCTISTAT_SECURE_COOKIES=1` to always mark the session cookie `Secure`. Do not publish raw port `8097` to the internet, and never set `OCTISTAT_NO_AUTH` on a reachable instance.
 
 ## Development

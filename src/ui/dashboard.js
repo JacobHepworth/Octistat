@@ -1,6 +1,15 @@
 (() => {
   const menu = document.querySelector('.menu');
   menu.addEventListener('click', () => menu.setAttribute('aria-expanded', String(menu.getAttribute('aria-expanded') !== 'true')));
+  const theme = document.getElementById('theme');
+  const root = document.documentElement;
+  theme.value = root.dataset.theme || '';
+  if (theme.selectedIndex < 0) { theme.value = ''; delete root.dataset.theme; }
+  theme.parentElement.hidden = false;
+  theme.addEventListener('change', () => {
+    if (theme.value) root.dataset.theme = theme.value; else delete root.dataset.theme;
+    try { localStorage.setItem('octistat.theme', theme.value); } catch { /* storage unavailable */ }
+  });
   document.querySelectorAll('[data-series]').forEach(button => {
     button.addEventListener('click', () => {
       const figure = button.closest('figure');
@@ -306,9 +315,54 @@
       trayByTarget.set(tray.getAttribute('data-tray-for'), tray);
     });
 
+    // Current users can nest inside each other, taking their own cards along
+    const bucketById = new Map();
+    dndBoard.querySelectorAll('.dnd-target-bucket').forEach(bucket => {
+      bucketById.set(bucket.getAttribute('data-target-id'), bucket);
+    });
+    const buckets = [...bucketById.values()];
+    const grid = dndBoard.querySelector('.dnd-targets-grid');
+    const isAccount = id => cardById.has(id) || bucketById.has(id);
+    const canNest = (srcId, targetId) => {
+      const seen = new Set();
+      for (let id = targetId; id && !seen.has(id); id = workingMap.get(id)) {
+        if (id === srcId) return false;
+        seen.add(id);
+      }
+      return isAccount(srcId);
+    };
+    const nest = (srcId, targetId) => {
+      if (!canNest(srcId, targetId)) return;
+      workingMap.set(srcId, targetId);
+      selectedSourceId = null;
+      syncDomFromState();
+    };
+    const release = srcId => {
+      workingMap.delete(srcId);
+      selectedSourceId = null;
+      syncDomFromState();
+    };
+
     let selectedSourceId = null;
 
+    function syncBuckets() {
+      const homeFor = id => trayByTarget.get(workingMap.get(id)) || grid;
+      // Return moved users to the grid first, so swapping two never nests one in itself
+      buckets.forEach((bucket, i) => {
+        if (bucket.parentElement === homeFor(bucket.dataset.targetId) || bucket.parentElement === grid) return;
+        grid.insertBefore(bucket, buckets.slice(i + 1).find(b => b.parentElement === grid) || null);
+      });
+      bucketById.forEach((bucket, id) => {
+        const home = homeFor(id);
+        if (bucket.parentElement !== home) home.appendChild(bucket);
+        bucket.classList.toggle('is-nested', home !== grid);
+        bucket.classList.toggle('is-staged', workingMap.get(id) !== savedMap.get(id));
+        bucket.classList.toggle('is-selected', selectedSourceId === id);
+      });
+    }
+
     function syncDomFromState() {
+      syncBuckets();
       // Move each card either into its assigned Current User tray OR back to its home Import Pool
       cardById.forEach((card, srcId) => {
         const assignedTarget = workingMap.get(srcId);
@@ -345,7 +399,7 @@
       // Toggle empty slot placeholder inside each Current User bucket
       trayByTarget.forEach((tray) => {
         const emptySlot = tray.querySelector('.dnd-empty-slot');
-        const hasCards = tray.querySelectorAll('.dnd-account-card').length > 0;
+        const hasCards = tray.querySelector('.dnd-account-card, .dnd-target-bucket') !== null;
         if (emptySlot) emptySlot.hidden = hasCards;
         const bucket = tray.closest('.dnd-target-bucket');
         if (bucket) bucket.classList.toggle('has-docked-cards', hasCards);
@@ -380,6 +434,12 @@
       const total = links.length + unlinks.length;
       changesInput.value = JSON.stringify({ links, unlinks });
       applyBtn.disabled = total === 0;
+      // Combining two current users also shares their history at sign-in
+      if (links.some(l => bucketById.has(l.source_user_id))) {
+        applyBtn.form.dataset.confirm = 'Combine these accounts? Anyone who signs in with one of them will see the history of all accounts combined with it. You can separate them later.';
+      } else {
+        delete applyBtn.form.dataset.confirm;
+      }
       applyBtn.textContent = `Save matches (${total})`;
       if (resetBtn) resetBtn.hidden = total === 0;
     }
@@ -389,6 +449,7 @@
 
     cardById.forEach((card, srcId) => {
       card.addEventListener('dragstart', (e) => {
+        e.stopPropagation();
         draggedSourceId = srcId;
         card.classList.add('is-dragging');
         if (e.dataTransfer) {
@@ -416,9 +477,7 @@
       if (undockBtn) {
         undockBtn.addEventListener('click', (e) => {
           e.stopPropagation();
-          workingMap.delete(srcId);
-          selectedSourceId = null;
-          syncDomFromState();
+          release(srcId);
         });
       }
     });
@@ -427,7 +486,33 @@
     dndBoard.querySelectorAll('.dnd-target-bucket').forEach(bucket => {
       const targetId = bucket.getAttribute('data-target-id');
 
+      bucket.addEventListener('dragstart', (e) => {
+        e.stopPropagation();
+        draggedSourceId = targetId;
+        bucket.classList.add('is-dragging');
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', targetId);
+        }
+      });
+
+      bucket.addEventListener('dragend', () => {
+        draggedSourceId = null;
+        bucket.classList.remove('is-dragging');
+        dndBoard.querySelectorAll('.is-drag-over').forEach(el => el.classList.remove('is-drag-over'));
+      });
+
+      bucket.querySelector('.dnd-bucket-head .dnd-undock-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        release(targetId);
+      });
+
       bucket.addEventListener('dragover', (e) => {
+        e.stopPropagation();
+        dndBoard.querySelectorAll('.is-drag-over').forEach(el => {
+          if (el !== bucket) el.classList.remove('is-drag-over');
+        });
+        if (draggedSourceId && !canNest(draggedSourceId, targetId)) return;
         e.preventDefault();
         if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
         bucket.classList.add('is-drag-over');
@@ -441,25 +526,36 @@
 
       bucket.addEventListener('drop', (e) => {
         e.preventDefault();
+        e.stopPropagation();
         bucket.classList.remove('is-drag-over');
         const srcId = draggedSourceId || (e.dataTransfer && e.dataTransfer.getData('text/plain'));
-        if (srcId && cardById.has(srcId) && srcId !== targetId) {
-          workingMap.set(srcId, targetId);
-          selectedSourceId = null;
-          syncDomFromState();
-        }
+        if (srcId) nest(srcId, targetId);
       });
 
-      // Click bucket while a card is selected to drop it in!
+      // Click to select a user, or to drop the selected account into it
       bucket.addEventListener('click', (e) => {
         if (e.target.closest('a, button, form, .dnd-account-card')) return;
-        if (selectedSourceId && cardById.has(selectedSourceId) && selectedSourceId !== targetId) {
-          workingMap.set(selectedSourceId, targetId);
-          selectedSourceId = null;
+        e.stopPropagation();
+        if (selectedSourceId && selectedSourceId !== targetId) {
+          nest(selectedSourceId, targetId);
+        } else {
+          selectedSourceId = selectedSourceId ? null : targetId;
           syncDomFromState();
         }
       });
     });
+
+    // Drop a nested user on the space between users to separate it
+    if (grid) {
+      grid.addEventListener('dragover', (e) => {
+        if (bucketById.has(draggedSourceId)) e.preventDefault();
+      });
+      grid.addEventListener('drop', (e) => {
+        if (!bucketById.has(draggedSourceId)) return;
+        e.preventDefault();
+        release(draggedSourceId);
+      });
+    }
 
     // Drop back onto any Left Import Column to unmerge / return card to unassigned pool
     dndBoard.querySelectorAll('.dnd-import-col').forEach(col => {
@@ -476,11 +572,7 @@
         e.preventDefault();
         col.classList.remove('is-drag-over');
         const srcId = draggedSourceId || (e.dataTransfer && e.dataTransfer.getData('text/plain'));
-        if (srcId && cardById.has(srcId)) {
-          workingMap.delete(srcId);
-          selectedSourceId = null;
-          syncDomFromState();
-        }
+        if (srcId && isAccount(srcId)) release(srcId);
       });
     });
 
@@ -516,7 +608,7 @@
           card.hidden = q.length > 0 && !card.textContent.toLowerCase().includes(q);
         });
         dndBoard.querySelectorAll('.dnd-target-bucket').forEach(bucket => {
-          bucket.hidden = q.length > 0 && !bucket.textContent.toLowerCase().includes(q);
+          bucket.hidden = q.length > 0 && !bucket.classList.contains('is-nested') && !bucket.textContent.toLowerCase().includes(q);
         });
       });
     }

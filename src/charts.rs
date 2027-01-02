@@ -73,8 +73,23 @@ fn xml_escape(raw: &str) -> String {
     out
 }
 
+/// The CSS color for a stored chart color, so charts follow the selected theme.
+/// Stored colors stay as hex because the API returns them.
+pub fn themed(color: &str) -> String {
+    let name = match color {
+        "#74d6bd" => "--tv",
+        "#86a6df" => "--film",
+        "#e6bf83" => "--audio",
+        "#c3b4d6" => "--live",
+        "#fc9999" => "--rose",
+        "#94a3b8" => "--sub",
+        _ => return format!("color-mix(in srgb,{color},#000 var(--deepen))"),
+    };
+    format!("var({name})")
+}
+
 /// 1. Compact SVG Sparkline (area + stroke + endpoint dot)
-pub fn render_sparkline(values: &[f64], color: &str, width: u32, height: u32) -> Markup {
+pub fn render_sparkline(values: &[f64], width: u32, height: u32) -> Markup {
     let w = width as f64;
     let h = height as f64;
     let pad = 3.0;
@@ -115,19 +130,18 @@ pub fn render_sparkline(values: &[f64], color: &str, width: u32, height: u32) ->
         h - 1.0,
         h - 1.0
     );
-    let grad_id = format!("sg_{}", color.trim_start_matches('#'));
 
     let svg = format!(
         r##"<svg class="sparkline" viewBox="0 0 {width} {height}" width="{width}" height="{height}" preserveAspectRatio="none">
             <defs>
-                <linearGradient id="{grad_id}" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="{color}" stop-opacity="0.34"/>
-                    <stop offset="100%" stop-color="{color}" stop-opacity="0.0"/>
+                <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.34"/>
+                    <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.0"/>
                 </linearGradient>
             </defs>
-            <path d="{area_pts}" fill="url(#{grad_id})"/>
-            <path d="{line_pts}" fill="none" stroke="{color}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="{last_x:.1}" cy="{last_y:.1}" r="2.4" fill="{color}"/>
+            <path d="{area_pts}" fill="url(#sparkGrad)"/>
+            <path d="{line_pts}" fill="none" stroke="var(--accent)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="{last_x:.1}" cy="{last_y:.1}" r="2.4" fill="var(--accent)"/>
         </svg>"##
     );
     PreEscaped(svg)
@@ -182,7 +196,7 @@ pub fn render_stacked_media_timeline(
         let _ = write!(
             svg,
             r##"<line x1="{pad_l:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="rgba(148,163,184,0.11)" stroke-dasharray="3 3"/>
-                <text x="{:.1}" y="{:.1}" fill="#a7afb7" font-size="10.5" font-family="var(--font-mono)" text-anchor="end">{label}</text>"##,
+                <text x="{:.1}" y="{:.1}" fill="var(--sub)" font-size="10.5" font-family="var(--font-mono)" text-anchor="end">{label}</text>"##,
             w - pad_r,
             pad_l - 7.0,
             y + 3.5
@@ -217,7 +231,8 @@ pub fn render_stacked_media_timeline(
             let y = cur_bottom - seg_h;
             let _ = write!(
                 svg,
-                r##"<rect x="{bx:.2}" y="{y:.2}" width="{bar_w:.2}" height="{seg_h:.2}" rx="1.5" fill="{col}" opacity="0.92"/>"##
+                r##"<rect x="{bx:.2}" y="{y:.2}" width="{bar_w:.2}" height="{seg_h:.2}" rx="1.5" fill="{}" opacity="0.92"/>"##,
+                themed(col)
             );
             cur_bottom = y;
         }
@@ -260,7 +275,7 @@ pub fn render_stacked_media_timeline(
             };
             let _ = write!(
                 svg,
-                r##"<text x="{cx:.1}" y="{:.1}" fill="#a7afb7" font-size="10" font-family="var(--font-mono)" text-anchor="middle">{dlbl}</text>"##,
+                r##"<text x="{cx:.1}" y="{:.1}" fill="var(--sub)" font-size="10" font-family="var(--font-mono)" text-anchor="middle">{dlbl}</text>"##,
                 h - 7.0
             );
         }
@@ -270,7 +285,7 @@ pub fn render_stacked_media_timeline(
     if !play_line.is_empty() {
         let _ = write!(
             svg,
-            r##"<path d="{play_line}" fill="none" stroke="#f8fafc" stroke-opacity="0.55" stroke-width="1.4" stroke-dasharray="3 2" pointer-events="none"/>"##
+            r##"<path d="{play_line}" fill="none" stroke="var(--ink)" stroke-opacity="0.55" stroke-width="1.4" stroke-dasharray="3 2" pointer-events="none"/>"##
         );
     }
 
@@ -334,12 +349,12 @@ pub fn render_concurrency_bandwidth_chart(points: &[ConcurrencyPoint], height: u
         r##"<svg class="chart-svg" viewBox="0 0 {w:.0} {h:.0}">
             <defs>
                 <linearGradient id="concGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#74d6bd" stop-opacity="0.35"/>
-                    <stop offset="100%" stop-color="#74d6bd" stop-opacity="0.02"/>
+                    <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.35"/>
+                    <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
                 </linearGradient>
                 <linearGradient id="tcGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="#fc9999" stop-opacity="0.40"/>
-                    <stop offset="100%" stop-color="#fc9999" stop-opacity="0.02"/>
+                    <stop offset="0%" stop-color="var(--rose)" stop-opacity="0.40"/>
+                    <stop offset="100%" stop-color="var(--rose)" stop-opacity="0.02"/>
                 </linearGradient>
             </defs>"##
     );
@@ -352,8 +367,8 @@ pub fn render_concurrency_bandwidth_chart(points: &[ConcurrencyPoint], height: u
         let _ = write!(
             svg,
             r##"<line x1="{pad_l:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="rgba(148,163,184,0.10)" stroke-dasharray="3 3"/>
-                <text x="{:.1}" y="{:.1}" fill="#74d6bd" font-size="10" font-family="var(--font-mono)" text-anchor="end">{s_val}</text>
-                <text x="{:.1}" y="{:.1}" fill="#e6bf83" font-size="10" font-family="var(--font-mono)" text-anchor="start">{m_val:.0}M</text>"##,
+                <text x="{:.1}" y="{:.1}" fill="var(--accent)" font-size="10" font-family="var(--font-mono)" text-anchor="end">{s_val}</text>
+                <text x="{:.1}" y="{:.1}" fill="var(--amber)" font-size="10" font-family="var(--font-mono)" text-anchor="start">{m_val:.0}M</text>"##,
             w - pad_r,
             pad_l - 6.0,
             y + 3.5,
@@ -393,10 +408,10 @@ pub fn render_concurrency_bandwidth_chart(points: &[ConcurrencyPoint], height: u
     let _ = write!(
         svg,
         r##"<path d="{total_area}" fill="url(#concGrad)"/>
-            <path d="{total_line}" fill="none" stroke="#74d6bd" stroke-width="2"/>
+            <path d="{total_line}" fill="none" stroke="var(--accent)" stroke-width="2"/>
             <path d="{tc_area}" fill="url(#tcGrad)"/>
-            <path d="{tc_line}" fill="none" stroke="#fc9999" stroke-width="1.5"/>
-            <path d="{mbps_line}" fill="none" stroke="#e6bf83" stroke-width="1.5" stroke-dasharray="4 2"/>"##
+            <path d="{tc_line}" fill="none" stroke="var(--rose)" stroke-width="1.5"/>
+            <path d="{mbps_line}" fill="none" stroke="var(--amber)" stroke-width="1.5" stroke-dasharray="4 2"/>"##
     );
 
     let col_w = plot_w / (n as f64);
@@ -417,7 +432,7 @@ pub fn render_concurrency_bandwidth_chart(points: &[ConcurrencyPoint], height: u
             let lbl = xml_escape(&p.label);
             let _ = write!(
                 svg,
-                r##"<text x="{cx:.1}" y="{:.1}" fill="#a7afb7" font-size="9.5" font-family="var(--font-mono)" text-anchor="middle">{lbl}</text>"##,
+                r##"<text x="{cx:.1}" y="{:.1}" fill="var(--sub)" font-size="9.5" font-family="var(--font-mono)" text-anchor="middle">{lbl}</text>"##,
                 h - 6.0
             );
         }
@@ -456,7 +471,7 @@ pub fn render_weekday_hour_heatmap(matrix: &[[i64; 24]; 7]) -> Markup {
         let x = pad_l + (hr as f64) * (cell_w + gap) + cell_w / 2.0;
         let _ = write!(
             svg,
-            r##"<text x="{x:.1}" y="13" fill="#a7afb7" font-size="9.5" font-family="var(--font-mono)" text-anchor="middle">{hr:02}h</text>"##
+            r##"<text x="{x:.1}" y="13" fill="var(--sub)" font-size="9.5" font-family="var(--font-mono)" text-anchor="middle">{hr:02}h</text>"##
         );
     }
 
@@ -464,7 +479,7 @@ pub fn render_weekday_hour_heatmap(matrix: &[[i64; 24]; 7]) -> Markup {
         let y = pad_t + (wd as f64) * (cell_h + gap);
         let _ = write!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" fill="#94a3b8" font-size="10" font-family="var(--font-mono)" text-anchor="end">{}</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" fill="var(--sub)" font-size="10" font-family="var(--font-mono)" text-anchor="end">{}</text>"##,
             pad_l - 7.0,
             y + cell_h * 0.72,
             weekdays[wd]
@@ -524,7 +539,7 @@ pub fn render_calendar_heatmap(days: &[(NaiveDate, i64)], scope: ChartScope<'_>)
         let y = pad_t + (wd as f64) * step + cell * 0.8;
         let _ = write!(
             svg,
-            r##"<text x="{:.1}" y="{y:.1}" fill="#a7afb7" font-size="9" font-family="var(--font-mono)" text-anchor="end">{lbl}</text>"##,
+            r##"<text x="{:.1}" y="{y:.1}" fill="var(--sub)" font-size="9" font-family="var(--font-mono)" text-anchor="end">{lbl}</text>"##,
             pad_l - 5.0
         );
     }
@@ -542,7 +557,7 @@ pub fn render_calendar_heatmap(days: &[(NaiveDate, i64)], scope: ChartScope<'_>)
             let mlbl = date.format("%b");
             let _ = write!(
                 svg,
-                r##"<text x="{x:.1}" y="12" fill="#a7afb7" font-size="9.5" font-family="var(--font-mono)">{mlbl}</text>"##
+                r##"<text x="{x:.1}" y="12" fill="var(--sub)" font-size="9.5" font-family="var(--font-mono)">{mlbl}</text>"##
             );
         }
 
@@ -612,7 +627,7 @@ pub fn render_donut_chart(
                     transform="rotate(-90 {cx:.1} {cy:.1})" data-tip="{tip}">
                     <title>{tip}</title>
                 </circle>"##,
-                b.color,
+                themed(&b.color),
                 (seg_len - 1.5).max(0.5),
                 circumference,
                 -offset
@@ -625,8 +640,8 @@ pub fn render_donut_chart(
     let cs = xml_escape(center_sub);
     let _ = write!(
         ring_svg,
-        r##"<text x="{cx:.1}" y="{:.1}" fill="#f8fafc" font-size="18" font-weight="700" font-family="var(--font-mono)" text-anchor="middle">{cv}</text>
-            <text x="{cx:.1}" y="{:.1}" fill="#a7afb7" font-size="9.5" font-family="var(--font-mono)" text-anchor="middle">{cs}</text>
+        r##"<text x="{cx:.1}" y="{:.1}" fill="var(--ink)" font-size="18" font-weight="700" font-family="var(--font-mono)" text-anchor="middle">{cv}</text>
+            <text x="{cx:.1}" y="{:.1}" fill="var(--sub)" font-size="9.5" font-family="var(--font-mono)" text-anchor="middle">{cs}</text>
         </svg>"##,
         cy + 1.0,
         cy + 16.0
@@ -645,7 +660,7 @@ pub fn render_donut_chart(
                         0.0
                     };
                     div class="legend-row" {
-                        span class="legend-swatch" style=(format!("background:{}", b.color)) {}
+                        span class="legend-swatch" style=(format!("background:{}", themed(&b.color))) {}
                         span class="legend-label" { (b.label) }
                         span class="legend-meta mono" {
                             @if b.count > 0 { (b.count) " · " }
@@ -726,7 +741,7 @@ pub fn render_polar_clock_24h(hourly_secs: &[i64; 24]) -> Markup {
         let _ = hr;
         let _ = write!(
             svg,
-            r##"<text x="{:.1}" y="{:.1}" fill="#94a3b8" font-size="9.5" font-family="var(--font-mono)" text-anchor="middle">{lbl}</text>"##,
+            r##"<text x="{:.1}" y="{:.1}" fill="var(--sub)" font-size="9.5" font-family="var(--font-mono)" text-anchor="middle">{lbl}</text>"##,
             cx + dx,
             cy + dy
         );
@@ -740,9 +755,9 @@ pub fn render_polar_clock_24h(hourly_secs: &[i64; 24]) -> Markup {
         .unwrap_or(20);
     let _ = write!(
         svg,
-        r##"<circle cx="{cx:.1}" cy="{cy:.1}" r="21" fill="#0b0e14" stroke="rgba(148,163,184,0.18)"/>
-            <text x="{cx:.1}" y="{:.1}" fill="#f8fafc" font-size="11" font-weight="700" font-family="var(--font-mono)" text-anchor="middle">{peak_hr:02}:00</text>
-            <text x="{cx:.1}" y="{:.1}" fill="#a7afb7" font-size="7.5" font-family="var(--font-mono)" text-anchor="middle">PEAK</text>
+        r##"<circle cx="{cx:.1}" cy="{cy:.1}" r="21" fill="var(--well)" stroke="rgba(148,163,184,0.18)"/>
+            <text x="{cx:.1}" y="{:.1}" fill="var(--ink)" font-size="11" font-weight="700" font-family="var(--font-mono)" text-anchor="middle">{peak_hr:02}:00</text>
+            <text x="{cx:.1}" y="{:.1}" fill="var(--sub)" font-size="7.5" font-family="var(--font-mono)" text-anchor="middle">PEAK</text>
         </svg>"##,
         cy + 0.5,
         cy + 10.5
@@ -779,7 +794,7 @@ pub fn render_horizontal_bars(buckets: &[BreakdownBucket]) -> Markup {
                         }
                     }
                     div class="hbar-track" {
-                        div class="hbar-fill" style=(format!("width:{width_pct:.1}%; background:{}", b.color)) {}
+                        div class="hbar-fill" style=(format!("width:{width_pct:.1}%; background:{}", themed(&b.color))) {}
                     }
                 }
             }
@@ -814,7 +829,7 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
         let _ = write!(
             svg,
             r##"<line x1="{x:.1}" y1="{:.1}" x2="{x:.1}" y2="{:.1}" stroke="rgba(148,163,184,0.13)" stroke-dasharray="2 3"/>
-                <text x="{x:.1}" y="15" fill="#a7afb7" font-size="10" font-family="var(--font-mono)" text-anchor="middle">{hr:02}:00</text>"##,
+                <text x="{x:.1}" y="15" fill="var(--sub)" font-size="10" font-family="var(--font-mono)" text-anchor="middle">{hr:02}:00</text>"##,
             pad_t - 4.0,
             h - 6.0
         );
@@ -827,7 +842,11 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
             day.date.weekday(),
             chrono::Weekday::Sat | chrono::Weekday::Sun
         );
-        let label_color = if is_weekend { "#cbd5e1" } else { "#94a3b8" };
+        let label_color = if is_weekend {
+            "var(--ink)"
+        } else {
+            "var(--sub)"
+        };
         let day_href = xml_escape(&history_period_href(
             day.date,
             false,
@@ -845,7 +864,7 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
         // Swimlane track background
         let _ = write!(
             svg,
-            r##"<rect x="{pad_l:.1}" y="{y:.1}" width="{plot_w:.1}" height="{row_h:.1}" rx="4" fill="rgba(15,23,42,0.72)" stroke="rgba(148,163,184,0.07)"/>
+            r##"<rect x="{pad_l:.1}" y="{y:.1}" width="{plot_w:.1}" height="{row_h:.1}" rx="4" fill="var(--well)" stroke="rgba(148,163,184,0.07)"/>
                 <a href="{day_href}" data-tip="{day_tip}" aria-label="{day_tip}"><text x="{:.1}" y="{:.1}" fill="{label_color}" font-size="10.5" font-family="var(--font-mono)" text-anchor="end">{date_lbl}</text></a>"##,
             pad_l - 10.0,
             y + row_h * 0.65
@@ -855,11 +874,11 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
             let x0 = pad_l + (seg.start_minute_of_day / 1440.0) * plot_w;
             let x1 = pad_l + (seg.end_minute_of_day / 1440.0) * plot_w;
             let bw = (x1 - x0).max(4.5);
-            let fill = seg.media_type.color();
+            let fill = themed(seg.media_type.color());
             let stroke = if seg.play_method == PlayMethod::Transcode {
-                "#fc9999"
+                "var(--rose)"
             } else if seg.play_method == PlayMethod::DirectStream {
-                "#e6bf83"
+                "var(--amber)"
             } else {
                 "rgba(255,255,255,0.22)"
             };
@@ -911,7 +930,7 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
                 let esc_lbl = xml_escape(&short_lbl);
                 let _ = write!(
                     svg,
-                    r##"<text x="{:.2}" y="{:.2}" fill="#090b10" font-size="9.5" font-weight="600" font-family="var(--font-sans)" pointer-events="none">{esc_lbl}</text>"##,
+                    r##"<text x="{:.2}" y="{:.2}" fill="var(--on-series)" font-size="9.5" font-weight="600" font-family="var(--font-sans)" pointer-events="none">{esc_lbl}</text>"##,
                     x0 + 5.0,
                     y + row_h * 0.65
                 );
@@ -926,9 +945,9 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
             "—".to_string()
         };
         let tot_col = if day.total_watch_secs > 0 {
-            "#cbd5e1"
+            "var(--ink)"
         } else {
-            "#475569"
+            "var(--border-strong)"
         };
         let _ = write!(
             svg,
@@ -944,14 +963,14 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
 
 fn heat_color(norm: f64) -> &'static str {
     if norm <= 0.001 {
-        "#2c3234"
+        "var(--heat-0)"
     } else if norm < 0.25 {
-        "#39655d"
+        "var(--heat-1)"
     } else if norm < 0.52 {
-        "#488e7d"
+        "var(--heat-2)"
     } else if norm < 0.78 {
-        "#58b29b"
+        "var(--heat-3)"
     } else {
-        "#84e2cb"
+        "var(--heat-4)"
     }
 }

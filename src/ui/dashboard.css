@@ -10,12 +10,13 @@
     --nav-ink:#b5bdc5; --nav-active:#223632; --ink-soft:#c4cbd2; --on-accent:#112320; --accent-hover:#99e1ce; --on-series:#090b10;
     --ok-ink:#6ee7b7; --danger-ink:#fda4af; --origin-ink:#c4b5fd;
     --heat-0:#2c3234; --heat-1:#39655d; --heat-2:#488e7d; --heat-3:#58b29b; --heat-4:#84e2cb;
+    --ok:#10b981; --danger:#f43f5e; --other:var(--sub);
     --deepen:0%; /* how far chart colors outside the palette are darkened */
     background:var(--canvas); color:var(--ink);
     font:14px/20px system-ui,sans-serif; font-variant-numeric:tabular-nums;
   }
   /* Themes. Each is built around the mint octopus, which keeps its own color. Ink, above, is the default. */
-  :root[data-theme] {
+  :root:is([data-theme],[data-vision],[data-contrast]) {
     --heat-1:color-mix(in srgb,var(--accent) 30%,var(--heat-0)); --heat-2:color-mix(in srgb,var(--accent) 52%,var(--heat-0));
     --heat-3:color-mix(in srgb,var(--accent) 74%,var(--heat-0)); --heat-4:var(--accent);
     --accent-hover:color-mix(in srgb,var(--accent) 80%,white);
@@ -58,6 +59,61 @@
     --nav-ink:#bed5ce; --nav-active:#1e5146;
   }
   :root[data-theme=shoreline] .auth h1 img { background:#12352f; border-radius:8px }
+  /* Color vision. These replace the colors that carry meaning and leave the theme's surfaces alone. Colors that share
+     a chart were picked by simulating each condition, and stay 3:1 or better against the panel in every theme. */
+  :root[data-vision] {
+    --accent:var(--tv); --amber:var(--audio); --violet:var(--ink); --ok:var(--tv); --danger:var(--rose); --on-accent:#0b0d12;
+    --ok-ink:var(--ink); --danger-ink:var(--ink); --origin-ink:var(--ink);
+    --c-7dd3fc:var(--c6); --c-f0abfc:var(--c7); --c-bef264:var(--c8);
+    --c-10b981:var(--tv); --c-22d3ee:var(--film); --c-f59e0b:var(--audio); --c-a78bfa:var(--live); --c-f43f5e:var(--rose);
+    --c-38bdf8:var(--c6); --c-818cf8:var(--c7); --c-fb7185:var(--c8); --c-34d399:var(--other); --c-fbbf24:var(--tv);
+  }
+  :root[data-theme=shoreline][data-vision] { --on-accent:#ffffff; --on-film:#000000; --accent-hover:color-mix(in srgb,var(--accent) 80%,black) }
+  /* Protanopia: blue against yellow and ochre */
+  :root[data-vision=protan] { --tv:#8a80fe; --film:#81deff; --audio:#f3f842; --live:#c74183; --rose:#ca8317; --c6:#26abc7; --c7:#e1ffce; --c8:#c8481b; --other:#c0c585; }
+  :root[data-theme=shoreline][data-vision=protan] { --tv:#360f94; --film:#5784fa; --audio:#427d02; --live:#8b599d; --rose:#940506; --c6:#2c8db3; --c7:#563958; --c8:#86906d; --other:#7b5447; }
+  /* Deuteranopia: blue against yellow and orange */
+  :root[data-vision=deutan] { --tv:#0493ff; --film:#6ae7fd; --audio:#fef132; --live:#8d6581; --rose:#dd7628; --c6:#57a6c4; --c7:#edf7d1; --c8:#8f6d15; --other:#dabe90; }
+  :root[data-theme=shoreline][data-vision=deutan] { --tv:#35168d; --film:#5787ff; --audio:#594921; --live:#7b49a4; --rose:#cc390f; --c6:#5f91b5; --c7:#4d3150; --c8:#d86c71; --other:#407066; }
+  /* Tritanopia: green against pink and red */
+  :root[data-vision=tritan] { --tv:#38a95f; --film:#66fcdf; --audio:#feb2ff; --live:#965ccd; --rose:#f65c5b; --c6:#427e49; --c7:#f6fdcf; --c8:#af5756; --other:#b5ccf0; }
+  :root[data-theme=shoreline][data-vision=tritan] { --tv:#0c6118; --film:#0897d3; --audio:#6c103c; --live:#ab66d2; --rose:#cb3b08; --c6:#59804c; --c7:#9a0115; --c8:#e25aab; --other:#865b3d; }
+  /* Achromatopsia: told apart by brightness alone */
+  :root[data-vision=mono] { --tv:#ffffff; --film:#8f8f8f; --audio:#cfcfcf; --live:#757575; --rose:#a6a6a6; --c6:#e6e6e6; --c7:#7f7f7f; --c8:#dadada; --other:#9a9a9a; }
+  :root[data-theme=shoreline][data-vision=mono] { --tv:#141414; --film:#767676; --audio:#3d3d3d; --live:#8c8c8c; --rose:#5e5e5e; --c6:#2b2b2b; --c7:#7d7d7d; --c8:#3a3a3a; --other:#646464; }
+  /* Edges between touching colors, so a segment never depends on its color alone */
+  :root:is([data-vision],[data-contrast]) :is(.split-mini,.look-bar) { gap:2px }
+  :root:is([data-vision],[data-contrast]) .day i+i { border-bottom:1px solid var(--panel) }
+  :root:is([data-vision],[data-contrast]) .seg { stroke:var(--panel); stroke-width:.8px }
+  :root:is([data-vision],[data-contrast]) .transcode { stroke-width:2.5px; stroke-dasharray:5 2 }
+  :root:is([data-vision],[data-contrast]) .nav-item[aria-current] { color:var(--ink); box-shadow:inset 3px 0 var(--accent) }
+  :root:is([data-vision],[data-contrast]) :is(.row-link,.panel-body p a,.sub a) { text-decoration:underline; text-underline-offset:3px }
+  /* High contrast. Works with any theme and color vision setting. */
+  :root[data-contrast=high] {
+    --canvas:#000000; --panel:#000000; --line:#9a9a9a; --ink:#ffffff; --sub:#e2e2e2; --other:#a7afb7;
+    --bg-panel-alt:#0d0d0d; --bg-hover:#333333; --border-strong:#ffffff; --rail:#000000; --well:#000000; --track:#4d4d4d;
+    --selected:#404040; --hover-soft:#2b2b2b; --wash:#ffffff2e; --nav-ink:#ffffff; --nav-active:#2b2b2b; --ink-soft:#f0f0f0;
+    --heat-0:#262626; --ok-ink:#ffffff; --danger-ink:#ffffff; --origin-ink:#ffffff;
+  }
+  :root[data-theme=shoreline][data-contrast=high] {
+    --canvas:#ffffff; --panel:#ffffff; --line:#6b6b6b; --ink:#000000; --sub:#2e2e2e; --other:#5d6a72;
+    --bg-panel-alt:#f5f5f5; --bg-hover:#dcdcdc; --border-strong:#000000; --well:#ffffff; --track:#bdbdbd;
+    --selected:#cfcfcf; --hover-soft:#e4e4e4; --wash:#0000001f; --ink-soft:#1a1a1a; --heat-0:#e6e6e6;
+    --ok-ink:#000000; --danger-ink:#000000; --origin-ink:#000000;
+  }
+  :root[data-theme=shoreline][data-contrast=high]:not([data-vision]) {
+    --accent:#064d3f; --tv:#064d3f; --film:#274a8f; --audio:#6b4500; --live:#5b3f82; --amber:#6b4500; --rose:#9a1c1c;
+  }
+  :root[data-vision][data-contrast=high] { --accent:color-mix(in srgb,var(--tv) 75%,var(--ink)) }
+  :root[data-theme=shoreline][data-contrast=high] aside {
+    --ink:#ffffff; --sub:#e2e2e2; --canvas:#000000; --line:#9a9a9a; --bg-hover:#333333; --hover-soft:#2b2b2b;
+    --border-strong:#ffffff; --nav-ink:#ffffff; --nav-active:#2b2b2b; --bg-panel-alt:#000000; background:#000000;
+  }
+  :root[data-contrast=high] :is(.pill-rose,.pill-amber,.overlap-head .pill) { color:var(--ink); font-weight:700 }
+  :root[data-contrast=high] :focus-visible { outline:3px solid var(--ink); outline-offset:2px }
+  :root[data-contrast=high] :is(.range-group [aria-current],.switch [aria-pressed=true]) { box-shadow:inset 0 0 0 2px var(--ink) }
+  :root[data-contrast=high] :is(.hbar-track,.split-mini,.session-bar) { background:var(--track) }
+  :root[data-contrast=high] :is(.dnd-account-card,.dnd-empty-slot,.hud-tooltip) { border-color:var(--line) }
   * { box-sizing:border-box }
   body,h1,h2,p,dl,dd,figure { margin:0 }
   .app-grid { display:grid; grid-template-columns:208px minmax(0,1fr); min-height:100vh }
@@ -187,8 +243,8 @@
 .flash-banner {
   margin: 12px 22px 0;
   padding: 10px 14px;
-  background: rgba(16, 185, 129, 0.12);
-  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: color-mix(in srgb,var(--ok) 12%,transparent);
+  border: 1px solid color-mix(in srgb,var(--ok) 35%,transparent);
   color: var(--ok-ink);
   border-radius: 8px;
   font-size: 12.5px;
@@ -196,8 +252,8 @@
 }
 
 .recording-warning {
-  background: rgba(244, 63, 94, 0.10);
-  border-color: rgba(244, 63, 94, 0.35);
+  background: color-mix(in srgb,var(--danger) 10%,transparent);
+  border-color: color-mix(in srgb,var(--danger) 35%,transparent);
   color: var(--danger-ink);
   overflow-wrap: anywhere;
 }
@@ -326,7 +382,7 @@ table.data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   color: #ffffff;
 }
 .btn-primary:hover { filter: brightness(1.1); }
-.btn-danger { background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.35); color: var(--danger-ink); }
+.btn-danger { background: color-mix(in srgb,var(--danger) 12%,transparent); border-color: color-mix(in srgb,var(--danger) 35%,transparent); color: var(--danger-ink); }
 .btn-demo-full { width: 100%; background: color-mix(in srgb,var(--accent) 12%,transparent); border-color: color-mix(in srgb,var(--accent) 35%,transparent); color: var(--cyan); }
 .btn-ghost-sm { width: 100%; padding: 5px 8px; font-size: 12px; color: var(--text-muted); background: transparent; }
 .btn-sm { padding: 4px 9px; font-size: 12px; }
@@ -368,8 +424,8 @@ input:focus, select:focus { outline: none; border-color: var(--cyan); }
   gap: 10px;
   padding: 7px 11px;
   border-radius: 7px;
-  background: rgba(16, 185, 129, 0.08);
-  border: 1px solid rgba(16, 185, 129, 0.28);
+  background: color-mix(in srgb,var(--ok) 8%,transparent);
+  border: 1px solid color-mix(in srgb,var(--ok) 28%,transparent);
 }
 .queued-file-meta {
   display: flex;
@@ -391,8 +447,8 @@ input:focus, select:focus { outline: none; border-color: var(--cyan); }
   flex-shrink: 0;
 }
 .queued-file-remove {
-  background: rgba(244, 63, 94, 0.14);
-  border: 1px solid rgba(244, 63, 94, 0.35);
+  background: color-mix(in srgb,var(--danger) 14%,transparent);
+  border: 1px solid color-mix(in srgb,var(--danger) 35%,transparent);
   color: var(--danger-ink);
   width: 22px;
   height: 22px;
@@ -405,7 +461,7 @@ input:focus, select:focus { outline: none; border-color: var(--cyan); }
   flex-shrink: 0;
 }
 .queued-file-remove:hover {
-  background: rgba(244, 63, 94, 0.32);
+  background: color-mix(in srgb,var(--danger) 32%,transparent);
   color: var(--ink);
 }
 
@@ -515,8 +571,8 @@ input:focus, select:focus { outline: none; border-color: var(--cyan); }
   background: color-mix(in srgb,var(--accent) 10%,transparent);
 }
 .dnd-account-card.is-unlink-staged {
-  border-color: rgba(244, 63, 94, 0.55);
-  background: rgba(244, 63, 94, 0.08);
+  border-color: color-mix(in srgb,var(--danger) 55%,transparent);
+  background: color-mix(in srgb,var(--danger) 8%,transparent);
 }
 
 .dnd-card-main { display: flex; align-items: center; gap: 8px; }
@@ -537,8 +593,8 @@ input:focus, select:focus { outline: none; border-color: var(--cyan); }
 
 .dnd-undock-btn {
   display: none;
-  background: rgba(244, 63, 94, 0.14);
-  border: 1px solid rgba(244, 63, 94, 0.32);
+  background: color-mix(in srgb,var(--danger) 14%,transparent);
+  border: 1px solid color-mix(in srgb,var(--danger) 32%,transparent);
   color: var(--danger-ink);
   width: 20px; height: 20px;
   border-radius: 5px;
@@ -547,7 +603,7 @@ input:focus, select:focus { outline: none; border-color: var(--cyan); }
   cursor: pointer;
   flex-shrink: 0;
 }
-.dnd-undock-btn:hover { background: rgba(244, 63, 94, 0.30); color: var(--ink); }
+.dnd-undock-btn:hover { background: color-mix(in srgb,var(--danger) 30%,transparent); color: var(--ink); }
 
 /* Docked appearance inside a Current User bucket */
 .dnd-account-card.is-docked {
@@ -559,8 +615,8 @@ input:focus, select:focus { outline: none; border-color: var(--cyan); }
 .dnd-account-card.is-docked .dnd-sug-hint { display: none; }
 
 .dnd-account-card.is-docked-saved {
-  background: rgba(16, 185, 129, 0.10);
-  border-color: rgba(16, 185, 129, 0.38);
+  background: color-mix(in srgb,var(--ok) 10%,transparent);
+  border-color: color-mix(in srgb,var(--ok) 38%,transparent);
 }
 .dnd-account-card.is-docked-staged {
   background: color-mix(in srgb,var(--accent) 13%,transparent);
@@ -588,7 +644,7 @@ input:focus, select:focus { outline: none; border-color: var(--cyan); }
   transition: border-color 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
 }
 .dnd-target-bucket.has-docked-cards {
-  border-color: rgba(16, 185, 129, 0.38);
+  border-color: color-mix(in srgb,var(--ok) 38%,transparent);
 }
 .dnd-target-bucket.is-drag-over {
   border-color: var(--cyan);
@@ -648,9 +704,10 @@ main { max-width:1536px; overflow-wrap:anywhere }
 aside { position:sticky; top:0; height:100vh; overflow:auto; display:flex; flex-direction:column }
 aside footer { margin-top:auto; padding:16px 12px 0; border:0 }
 #navigation form { margin:28px 10px 0 }
-.theme-picker { display:block; margin:28px 10px 0; color:var(--sub); font-size:12px }
-.theme-picker select { width:100%; margin-top:4px }
-.theme-picker+form { margin-top:12px !important }
+.look { display:grid; gap:18px }
+.look-check { display:flex; align-items:center; gap:8px; width:fit-content; min-height:36px; cursor:pointer }
+.look-bar { display:flex; height:16px; border-radius:4px; overflow:hidden }
+.look-bar span { flex:1 }
 .topbar,.topbar-controls,.actions,.stream-actions,.tabs { display:flex; align-items:center; flex-wrap:wrap; gap:12px }
 .topbar { justify-content:space-between }
 .status { max-width:100% }

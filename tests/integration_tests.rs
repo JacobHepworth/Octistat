@@ -2351,7 +2351,6 @@ async fn viewers_see_only_their_own_data_and_admins_see_everything() {
         "/libraries",
         "/telemetry",
         "/import",
-        "/settings",
         "/partials/live",
     ] {
         let (status, dest, _) = get_as(&app, &alice, uri).await;
@@ -3213,7 +3212,7 @@ async fn plex_owner_and_shared_users_sign_in_and_strangers_are_refused() {
         assert_eq!(status, StatusCode::OK, "{uri}");
         assert!(body.contains("Sam Film") && !body.contains("Olga Secret"));
     }
-    for uri in ["/", "/users", "/settings"] {
+    for uri in ["/", "/users", "/import"] {
         assert_eq!(get_as(&app, sam, uri).await.1, dest, "{uri}");
     }
     let (status, _, _) = get_as(&app, sam, "/api/v1/stats").await;
@@ -3317,6 +3316,76 @@ async fn a_plex_visit_belongs_to_one_browser_and_works_once() {
     assert!(!get_text(&app, "/login").await.contains("/login/plex"));
     let (dest, _) = plex_step(&app, "/login/plex", "").await;
     assert!(dest.contains("No%20Plex%20server"), "{dest}");
+}
+
+#[tokio::test]
+async fn setup_leaves_the_server_name_blank_and_uses_the_servers_own() {
+    for (reported, typed, expected) in [
+        (Some("Living Room"), "", "Living Room"),
+        (Some("Living Room"), "%20Den%20", "Den"),
+        (Some(" "), "", "Media server"),
+        (None, "", "Media server"),
+    ] {
+        let mut router = Router::new().route(
+            "/Users/AuthenticateByName",
+            post(|| async {
+                Json(json!({"AccessToken": "t", "User": {"Id": "a", "Name": "admin", "Policy": {"IsAdministrator": true}}}))
+            }),
+        );
+        if let Some(name) = reported {
+            router = router.route(
+                "/System/Info/Public",
+                get(move || async move { Json(json!({"ServerName": name})) }),
+            );
+        }
+        let url = serve_mock(router).await;
+        let (db, engine) = app_with(&[]);
+        let app = build_router(AppState::new(db.clone(), engine, true));
+        let page = get_text(&app, "/setup").await;
+        assert!(!page.contains("value=\"Ferrofin\""));
+        let form = format!("server_url={url}&server_name={typed}&username=admin&password=pw");
+        let dest = submit(&app, "/setup/media-server", &form).await;
+        assert!(dest.starts_with("/import"), "{dest}");
+        assert_eq!(db.list_servers().unwrap()[0].name, expected);
+    }
+}
+
+#[tokio::test]
+async fn viewers_get_only_appearance_settings() {
+    let (db, engine) = app_with(&[]);
+    db.create_initial_admin("admin", "StrongPass123!").unwrap();
+    let viewer = db
+        .create_media_sso_session("bob", "bob", false, "jellyfin")
+        .unwrap();
+    let admin = db
+        .create_media_sso_session("amy", "amy", true, "jellyfin")
+        .unwrap();
+    let app = build_router(AppState::new(db, engine, true));
+    for (path, token, status, settings) in [
+        ("/settings", &viewer, StatusCode::OK, false),
+        ("/import", &viewer, StatusCode::SEE_OTHER, false),
+        ("/settings", &admin, StatusCode::OK, true),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("cookie", format!("octistat_session={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(body.contains("id=\"appearance\""), status == StatusCode::OK);
+        for private in ["id=\"connections\"", "id=\"keys\"", "id=\"database\""] {
+            assert_eq!(body.contains(private), settings, "{path} {private}");
+        }
+    }
 }
 
 #[tokio::test]

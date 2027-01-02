@@ -492,7 +492,8 @@ pub async fn auth_gate_middleware(
         }
 
         // Scoped Viewer role: their own `/users/{their_id}` profile, plus the history pages,
-        // exports and posters, whose handlers restrict every query to the principal's user ID.
+        // exports and posters, whose handlers restrict every query to the principal's user ID, and
+        // `/settings`, which shows them only Appearance.
         let my_uid = principal.scoped_user_id.clone().unwrap_or_default();
         let my_profile_url = format!("/users/{}", url_enc(&my_uid));
 
@@ -500,6 +501,7 @@ pub async fn auth_gate_middleware(
             if matches!(
                 path.as_str(),
                 "/history"
+                    | "/settings"
                     | "/api/v1/export/history.csv"
                     | "/api/v1/export/history.json"
                     | "/api/v1/poster"

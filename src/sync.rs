@@ -854,6 +854,16 @@ impl TelemetryEngine {
         }
     }
 
+    /// The name a Jellyfin or Ferrofin server gives itself, which needs no sign-in.
+    pub async fn reported_server_name(&self, server_url: &str) -> Option<String> {
+        let url = format!("{server_url}/System/Info/Public");
+        let resp = self.http.get(url).send().await.ok()?;
+        let info: Value = resp.error_for_status().ok()?.json().await.ok()?;
+        val_str(&info, &["ServerName", "serverName"])
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+    }
+
     /// Probes `/System/Info` on a Jellyfin or Ferrofin server.
     async fn probe_media_browser(
         &self,

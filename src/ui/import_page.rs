@@ -5,7 +5,7 @@ use crate::auth::ApiTokenRecord;
 use crate::models::{
     DatabaseHealth, IdentityPatchbayData, ImportReport, MediaServer, WebhookConfig,
 };
-use crate::ui::layout::{fmt_bytes, fmt_int, zone_label};
+use crate::ui::layout::{fmt_bytes, fmt_int, render_appearance, zone_label};
 use crate::ui::users::{render_identity_patchbay, unassigned_account_count};
 
 #[allow(clippy::too_many_arguments)]
@@ -25,6 +25,7 @@ pub fn render_import_and_settings_page(
             a href="#connections" {"Connections"}
             a href="#notifications" {"Notifications"}
             a href="#keys" {"API keys"}
+            a href="#appearance" {"Appearance"}
             a href="#time-zone" {"Time zone"}
             a href="#database" {"Database"}
             a href="#upload" {"Import history"}
@@ -278,6 +279,8 @@ pub fn render_import_and_settings_page(
                 }
             }
         }
+
+        (render_appearance())
 
         section class="panel" id="time-zone" {
             div class="panel-head" {

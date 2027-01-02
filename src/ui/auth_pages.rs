@@ -30,7 +30,7 @@ pub fn render_setup_page(
                         }
 
                         @if let Some(err) = error_msg {
-                            div role="alert" style="padding:10px 12px; border-radius:7px; background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:var(--danger-ink); font-size:12.5px;" {
+                            div role="alert" style="padding:10px 12px; border-radius:7px; background:color-mix(in srgb,var(--danger) 14%,transparent); border:1px solid color-mix(in srgb,var(--danger) 35%,transparent); color:var(--danger-ink); font-size:12.5px;" {
                                 (err)
                             }
                         }
@@ -61,8 +61,8 @@ pub fn render_setup_page(
                             }
                             div class="grid-2" style="gap:10px;" {
                                 div class="field" {
-                                    label for="auth_pages-2" { "Server Display Name" }
-                                    input id="auth_pages-2" type="text" name="server_name" value="Ferrofin";
+                                    label for="auth_pages-2" { "Server Display Name (optional)" }
+                                    input id="auth_pages-2" type="text" name="server_name" autocomplete="off";
                                 }
                                 div class="field" {
                                     label for="auth_pages-3" { "Engine Type" }
@@ -165,7 +165,7 @@ pub fn render_login_page(
                         }
 
                         @if let Some(err) = error_msg {
-                            div role="alert" style="padding:9px 12px; border-radius:7px; background:rgba(244,63,94,0.14); border:1px solid rgba(244,63,94,0.35); color:var(--danger-ink); font-size:12px;" {
+                            div role="alert" style="padding:9px 12px; border-radius:7px; background:color-mix(in srgb,var(--danger) 14%,transparent); border:1px solid color-mix(in srgb,var(--danger) 35%,transparent); color:var(--danger-ink); font-size:12px;" {
                                 (err)
                             }
                         }

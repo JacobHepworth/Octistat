@@ -82,8 +82,12 @@ pub fn themed(color: &str) -> String {
         "#e6bf83" => "--audio",
         "#c3b4d6" => "--live",
         "#fc9999" => "--rose",
-        "#94a3b8" => "--sub",
-        _ => return format!("color-mix(in srgb,{color},#000 var(--deepen))"),
+        "#94a3b8" => "--other",
+        // Color vision settings replace these one by one.
+        _ => {
+            let name = color.trim_start_matches('#');
+            return format!("var(--c-{name},color-mix(in srgb,{color},#000 var(--deepen)))");
+        }
     };
     format!("var({name})")
 }
@@ -231,7 +235,7 @@ pub fn render_stacked_media_timeline(
             let y = cur_bottom - seg_h;
             let _ = write!(
                 svg,
-                r##"<rect x="{bx:.2}" y="{y:.2}" width="{bar_w:.2}" height="{seg_h:.2}" rx="1.5" fill="{}" opacity="0.92"/>"##,
+                r##"<rect class="seg" x="{bx:.2}" y="{y:.2}" width="{bar_w:.2}" height="{seg_h:.2}" rx="1.5" fill="{}" opacity="0.92"/>"##,
                 themed(col)
             );
             cur_bottom = y;
@@ -875,6 +879,16 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
             let x1 = pad_l + (seg.end_minute_of_day / 1440.0) * plot_w;
             let bw = (x1 - x0).max(4.5);
             let fill = themed(seg.media_type.color());
+            let on_fill = if seg.media_type == MediaType::Movie {
+                "var(--on-film,var(--on-series))"
+            } else {
+                "var(--on-series)"
+            };
+            let transcode = if seg.play_method == PlayMethod::Transcode {
+                "transcode"
+            } else {
+                ""
+            };
             let stroke = if seg.play_method == PlayMethod::Transcode {
                 "var(--rose)"
             } else if seg.play_method == PlayMethod::DirectStream {
@@ -913,7 +927,7 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
             let _ = write!(
                 svg,
                 r##"<a class="swim-block" href="{title_href}" data-tip="{tip}" aria-label="{tip}">
-                    <rect x="{x0:.2}" y="{by:.2}" width="{bw:.2}" height="{bh:.2}" rx="3.2" fill="{fill}" fill-opacity="0.86" stroke="{stroke}" stroke-width="{stroke_w}"/>
+                    <rect class="{transcode}" x="{x0:.2}" y="{by:.2}" width="{bw:.2}" height="{bh:.2}" rx="3.2" fill="{fill}" fill-opacity="0.86" stroke="{stroke}" stroke-width="{stroke_w}"/>
                     <title>{tip}</title>"##
             );
 
@@ -930,7 +944,7 @@ pub fn render_user_swimlane_timeline(days: &[UserSwimlaneDay], user_id: &str) ->
                 let esc_lbl = xml_escape(&short_lbl);
                 let _ = write!(
                     svg,
-                    r##"<text x="{:.2}" y="{:.2}" fill="var(--on-series)" font-size="9.5" font-weight="600" font-family="var(--font-sans)" pointer-events="none">{esc_lbl}</text>"##,
+                    r##"<text x="{:.2}" y="{:.2}" fill="{on_fill}" font-size="9.5" font-weight="600" font-family="var(--font-sans)" pointer-events="none">{esc_lbl}</text>"##,
                     x0 + 5.0,
                     y + row_h * 0.65
                 );

@@ -486,13 +486,14 @@ pub fn render_user_detail(
             div class="panel-head" {
                 div {
                     h2 class="panel-title" { "Playback timeline" }
-                    div class="panel-sub" { "Exact chronological start→end playback blocks across the 24-hour clock (" (crate::ui::layout::zone_label(zone)) "). Red border = Transcode · Amber border = Direct Stream" }
+                    div class="panel-sub" { "Exact chronological start→end playback blocks across the 24-hour clock (" (crate::ui::layout::zone_label(zone)) "). Heavier border = Transcode" }
                 }
                 div class="chart-legend-inline mono" {
                     span { span class="swatch-dot" style=(format!("background:{}", crate::charts::themed(MediaType::Episode.color()))) {} "Episode" }
                     span { span class="swatch-dot" style=(format!("background:{}", crate::charts::themed(MediaType::Movie.color()))) {} "Movie" }
                     span { span class="swatch-dot" style=(format!("background:{}", crate::charts::themed(MediaType::Audio.color()))) {} "Audio" }
                     span style="color:var(--rose);" { "□ Transcode" }
+                    span style="color:var(--amber);" { "□ Direct Stream" }
                     div class="range-group" style="margin-left:6px;" {
                         @for depth in [18usize, 35, 60] {
                             a class=(if detail.swimlane_days.len() == depth { "range-btn active" } else { "range-btn" })

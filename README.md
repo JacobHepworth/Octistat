@@ -85,7 +85,7 @@ A few things work differently on Plex:
 
 On **Overview**, select **Customize** to choose from ten activity metrics, toggle stream details and sparklines, or hide sections, including **Genre mix by viewer**. Drag section cards to reorder them, or drop one on the side of another to show the two side by side on wide screens. **Show all** restores every field, **Compact** keeps the essentials, and **Reset to defaults** restores the original layout. Select **Save layout** to remember your choices in this browser across date ranges. People sharing a browser profile on the same site share this layout. Layout settings are saved in browser storage.
 
-Choose a **Theme** at the bottom of the sidebar. **Ink** is the default. **Abyss** is navy, **Kelp** is green, **Anemone** is plum and orchid, and **Shoreline** is light with a teal sidebar. The choice is saved in this browser and also applies to the sign-in page.
+Choose a theme under **Settings → Appearance**. **Ink** is the default. **Abyss** is navy, **Kelp** is green, **Anemone** is plum and orchid, and **Shoreline** is light with a teal sidebar. **Color vision** changes the chart and status colors for protanopia, deuteranopia, tritanopia, or achromatopsia, and **High contrast** uses black or white backgrounds with stronger text, borders, and focus outlines. Both work with any theme. These choices are saved in this browser and also apply to the sign-in page. People who see only their own data have a Settings page with just these options.
 
 **All** and **Last 12 Months** include the full selected history. When **All** covers more than 180 days, the activity chart groups watch time by month so earlier years stay visible. The Now playing panel refreshes as streams start, pause, or stop.
 

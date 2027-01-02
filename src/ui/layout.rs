@@ -37,6 +37,15 @@ pub fn render_octopus_icon(size: u32) -> Markup {
     html! { img src=(OCTOPUS_FAVICON_URI.as_str()) alt="" width=(size) height=(size); }
 }
 
+/// Color vision settings, matched by `data-vision` in the stylesheet.
+const VISIONS: [(&str, &str); 5] = [
+    ("", "Standard colors"),
+    ("protan", "Protanopia or protanomaly (red)"),
+    ("deutan", "Deuteranopia or deuteranomaly (green)"),
+    ("tritan", "Tritanopia or tritanomaly (blue)"),
+    ("mono", "Achromatopsia (no color)"),
+];
+
 /// Theme names as stored in the browser and matched by `data-theme` in the stylesheet.
 /// The empty name is the default.
 const THEMES: [(&str, &str); 5] = [
@@ -47,10 +56,60 @@ const THEMES: [(&str, &str); 5] = [
     ("shoreline", "Shoreline (light)"),
 ];
 
-/// The stylesheet, after a script that applies the saved theme before the first paint.
+/// The Appearance settings. Each browser keeps its own, so viewers can change them too.
+pub fn render_appearance() -> Markup {
+    html! {
+        section class="panel" id="appearance" {
+            div class="panel-head" {
+                div {
+                    h2 class="panel-title" { "Appearance" }
+                    div class="panel-sub" { "Applies right away and is saved in this browser only, including for the sign-in page" }
+                }
+            }
+            div class="panel-body look" {
+                div class="form-grid" {
+                    div class="field" {
+                        label for="look-theme" { "Theme" }
+                        select id="look-theme" data-look="theme" autocomplete="off" disabled {
+                            @for (value, label) in THEMES { option value=(value) { (label) } }
+                        }
+                    }
+                    div class="field" {
+                        label for="look-vision" { "Color vision" }
+                        select id="look-vision" data-look="vision" autocomplete="off" disabled {
+                            @for (value, label) in VISIONS { option value=(value) { (label) } }
+                        }
+                    }
+                }
+                label class="look-check" {
+                    input type="checkbox" data-look="contrast" value="high" autocomplete="off" disabled;
+                    "High contrast"
+                }
+                div {
+                    div class="look-bar" aria-hidden="true" {
+                        @for (color, _) in SAMPLES { span style=(format!("background:var({color})")) {} }
+                    }
+                    div class="key" {
+                        @for (color, label) in SAMPLES { span style=(format!("--color:var({color})")) { (label) } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const SAMPLES: [(&str, &str); 5] = [
+    ("--tv", "TV, direct play"),
+    ("--film", "Movies"),
+    ("--audio", "Audio, direct stream"),
+    ("--live", "Live TV"),
+    ("--rose", "Transcode"),
+];
+
+/// The stylesheet, after a script that applies the saved appearance before the first paint.
 pub(crate) fn theme_head() -> Markup {
     html! {
-        script { (PreEscaped("try{const t=localStorage.getItem('octistat.theme');if(t)document.documentElement.dataset.theme=t}catch{}")) }
+        script { (PreEscaped("try{for(const k of ['theme','vision','contrast']){const v=localStorage.getItem('octistat.'+k);if(v)document.documentElement.dataset[k]=v}}catch{}")) }
         style { (PreEscaped(DASHBOARD_CSS)) }
     }
 }
@@ -131,12 +190,7 @@ pub fn render_shell(shell: &PageShell<'_>, body: Markup) -> Markup {
                                 nav class="nav-list" {
                                     a class="nav-item" href="/" aria-current=[(shell.active_tab==NavTab::Users).then_some("page")] { "My data" }
                                     a class="nav-item" href="/history" aria-current=[(shell.active_tab==NavTab::History).then_some("page")] { "My history" }
-                                }
-                            }
-                            label class="theme-picker" hidden {
-                                "Theme"
-                                select id="theme" autocomplete="off" {
-                                    @for (value, label) in THEMES { option value=(value) { (label) } }
+                                    a class="nav-item" href="/settings" aria-current=[(shell.active_tab==NavTab::Import).then_some("page")] { "Settings" }
                                 }
                             }
                             form method="post" action="/logout" { button class="btn btn-ghost-sm" { "Sign out" } }

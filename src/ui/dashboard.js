@@ -1,14 +1,22 @@
 (() => {
   const menu = document.querySelector('.menu');
   menu.addEventListener('click', () => menu.setAttribute('aria-expanded', String(menu.getAttribute('aria-expanded') !== 'true')));
-  const theme = document.getElementById('theme');
-  const root = document.documentElement;
-  theme.value = root.dataset.theme || '';
-  if (theme.selectedIndex < 0) { theme.value = ''; delete root.dataset.theme; }
-  theme.parentElement.hidden = false;
-  theme.addEventListener('change', () => {
-    if (theme.value) root.dataset.theme = theme.value; else delete root.dataset.theme;
-    try { localStorage.setItem('octistat.theme', theme.value); } catch { /* storage unavailable */ }
+  document.querySelectorAll('[data-look]').forEach(control => {
+    const look = document.documentElement.dataset;
+    const key = control.dataset.look;
+    const check = control.type === 'checkbox';
+    if (check) control.checked = look[key] === control.value;
+    else {
+      control.value = look[key] || '';
+      // A saved choice that no longer exists
+      if (control.selectedIndex < 0) { control.value = ''; delete look[key]; }
+    }
+    control.disabled = false;
+    control.addEventListener('change', () => {
+      const value = check && !control.checked ? '' : control.value;
+      if (value) look[key] = value; else delete look[key];
+      try { localStorage.setItem(`octistat.${key}`, value); } catch { /* storage unavailable */ }
+    });
   });
   document.querySelectorAll('[data-series]').forEach(button => {
     button.addEventListener('click', () => {

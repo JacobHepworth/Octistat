@@ -459,13 +459,14 @@ async fn action_setup_media_server(
             .await
             .unwrap_or(auth_res.access_token),
     };
-    let srv_name = form
-        .server_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Ferrofin")
-        .to_string();
+    let srv_name = match form.server_name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => state
+            .engine
+            .reported_server_name(&server_url)
+            .await
+            .unwrap_or_else(|| "Media server".to_owned()),
+    };
 
     let mut srv = MediaServer::new(
         srv_name,
@@ -1173,8 +1174,27 @@ async fn page_history(
 async fn page_import(
     State(state): State<AppState>,
     Query(q): Query<RangeQuery>,
+    req_ext: axum::http::Extensions,
 ) -> Result<Html<String>, AppError> {
     let health = state.db.health()?;
+    // Viewers only get the settings their own browser keeps.
+    if viewer_scope(&req_ext).is_some() {
+        let markup = render_shell(
+            &PageShell {
+                title: "Settings",
+                active_tab: NavTab::Import,
+                range: TimeRange::Days30,
+                range_base_path: "/settings",
+                show_range_picker: false,
+                health: &health,
+                servers: None,
+                recorder_alive: state.engine.recorder_loop_alive(),
+                flash: None,
+            },
+            crate::ui::layout::render_appearance(),
+        );
+        return Ok(Html(markup.into_string()));
+    }
     let servers = state.db.list_servers()?;
     let imports = state.db.list_import_jobs()?;
     let patchbay = state.db.identity_patchbay_data()?;
